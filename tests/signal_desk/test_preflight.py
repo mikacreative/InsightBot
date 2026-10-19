@@ -170,7 +170,8 @@ def test_a_thin_envelope_reports_the_predicted_overrun_and_keeps_the_paid_path(
     isolated_ledger(tmp_path, monkeypatch, limit='0.10')
     p = plan()
     pf = p['preflight']
-    ceiling = c.quote_recipe(p['mode'])
+    ceiling = c.estimate({c.DETAIL_V1: p['budget']['body_reads'],
+                          c.COMMENT_V2: p['budget']['comment_reads']})[0]
     assert pf['spend_ceiling_cny'] == str(ceiling)
     assert pf['envelope_remaining_cny'] == '0.10'
     assert pf['spend_overrun_cny'] == str(ceiling - Decimal('0.10'))
@@ -295,3 +296,30 @@ def test_a_plan_with_no_brand_id_cannot_hold_an_envelope(tmp_path, monkeypatch):
     assert p['brand_id'] is None
     assert p['preflight']['envelope_present'] is False
     assert p['contract']['envelope'] is None
+
+
+def test_quote_tracks_custom_body_and_comment_allowances(tmp_path, monkeypatch):
+    from insightbot.signal_desk import authorization as a
+    isolated_ledger(tmp_path, monkeypatch, limit='5')
+    a.set_policy(tmp_path / 'spend.jsonl', BRAND['id'], monthly_limit='5',
+                 enabled=True, allow_renew=False, renew_until=None,
+                 expected_version=0, actor='test-admin')
+    for bodies, comments, expected in [(1, 0, '0.15'), (6, 0, '0.90'), (2, 4, '0.90')]:
+        p = plan(budget={'body_reads': bodies, 'comment_reads': comments})
+        pf = p['preflight']
+        preview = a.preview(tmp_path / 'spend.jsonl', p)
+        assert Decimal(pf['spend_ceiling_cny']) == Decimal(expected)
+        assert pf['spend_ceiling_cny'] == preview['maximum_cny']
+        assert pf['spend_calls'] == {c.DETAIL_V1: bodies, c.COMMENT_V2: comments}
+        assert c.SEARCH_V4 not in pf['spend_calls']
+        assert note_with(pf, '模型、席位与人工成本未计入')
+        assert note_with(pf, '未扣除缓存命中')
+        # Recomputed quotes are derived: existing acquisition caches stay valid.
+        assert r._plan_hash(p) == r._plan_hash({**p, 'preflight': r.preflight(p)})
+
+
+def test_zero_allowances_never_fall_back_to_mode_recipe(tmp_path, monkeypatch):
+    isolated_ledger(tmp_path, monkeypatch, limit='5')
+    p = plan(budget={'body_reads': 0, 'comment_reads': 0})
+    assert Decimal(p['preflight']['spend_ceiling_cny']) == 0
+    assert p['preflight']['spend_overrun_cny'] is None

@@ -414,7 +414,11 @@ def preflight(plan: dict) -> dict:
     mode = plan.get('mode') if plan.get('mode') in MODES else DEFAULT_MODE
     task = plan.get('task_type') if plan.get('task_type') in METHODS else ''
     budget = plan.get('budget') or mode_budget(mode)
-    ceiling = costcontrol.quote_recipe(mode)
+    from . import authorization
+    # Match grant issuance exactly; mode recipes include a search provider that
+    # this pipeline does not use and omit user-enabled comment reads.
+    calls = authorization.call_limits(plan)
+    ceiling, quote_lines = costcontrol.estimate(calls)
     envelope = _approved_envelope(str(plan.get('brand_id') or '').strip())
     remaining = None
     if envelope is not None:
@@ -431,7 +435,10 @@ def preflight(plan: dict) -> dict:
     unreadable = missing_primary_layers(task) if task else []
     shortfall = mode_shortfall(mode, task) if task else []
 
-    notes = [f'预计花费上界 ¥{ceiling.normalize()}（{MODES[mode]["name"]}模式一轮配方，仅计变动费用）。']
+    notes = [f'JustOneAPI 调用金额上界 ¥{ceiling.normalize()}（冻结正文 {calls[costcontrol.DETAIL_V1]} 次'
+             f'、评论 {calls[costcontrol.COMMENT_V2]} 次；仅计成功调用的变动费用）。',
+             '千瓜检索与结构读取使用既有席位额度，不计入上述金额；模型、席位与人工成本未计入。',
+             '这是未扣除缓存命中的调用上界，不是实际账单，也不授予付费权限。']
     if envelope is None:
         notes.append(f'未声明花费额度（{costcontrol.SPEND_LIMIT_ENV}）：付费正文与评论通路不可用，'
                      '正文只能读免费片段。')
@@ -439,7 +446,7 @@ def preflight(plan: dict) -> dict:
         notes.append(f'信封余量 ¥{remaining.normalize()} 已用尽：付费正文与评论通路不可用，'
                      '正文只能读免费片段。')
     if overrun is not None and overrun > 0:
-        notes.append(f'本轮配方上界超出信封余量 ¥{overrun.normalize()}：可能中途被费控关口拦下。')
+        notes.append(f'本轮调用金额上界超出信封余量 ¥{overrun.normalize()}：可能中途被费控关口拦下。')
     if unreadable:
         # 与下面一条措辞必须分开：这个靠上读取器解决，那个靠换模式解决（§3.1-P3）。
         notes.append(f'本轮未接入 {"／".join(unreadable)} 证据层：管线尚无读取器，'
@@ -463,6 +470,7 @@ def preflight(plan: dict) -> dict:
                      '零稿风险未知，不做产出承诺。')
 
     return {'version': PREFLIGHT_VERSION, 'spend_ceiling_cny': str(ceiling),
+            'spend_calls': calls, 'spend_quote_lines': list(quote_lines),
             'envelope_present': envelope is not None,
             'envelope_remaining_cny': None if remaining is None else str(remaining),
             'spend_overrun_cny': str(overrun) if overrun is not None and overrun > 0 else None,
