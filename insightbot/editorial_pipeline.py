@@ -14,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from html import unescape
 from typing import Any
+from urllib.parse import urlsplit
 
 import feedparser
 import requests
@@ -488,6 +489,10 @@ def _get_rss_sources(config: dict) -> list[dict]:
 # ---------- Search: Global Candidate Supplementation ----------
 
 
+class BaiduSearchBlocked(RuntimeError):
+    """Baidu returned a verification page in place of search results."""
+
+
 def search_global_candidates(*, config: dict, logger) -> list[dict]:
     """
     读取 config["search"]，执行搜索引擎查询，归一化为 GlobalCandidate。
@@ -507,6 +512,7 @@ def search_global_candidates(*, config: dict, logger) -> list[dict]:
         logger.info(f"🔍 搜索 query 为空，已从栏目 keywords 自动派生 {len(queries)} 条")
 
     all_results: list[dict] = []
+    successful_queries = blocked_queries = 0
     for q in queries:
         keywords = q.get("keywords", "").strip()
         if not keywords:
@@ -532,13 +538,20 @@ def search_global_candidates(*, config: dict, logger) -> list[dict]:
                 normalized = _normalize_search_result(r, section_hints=section_hints)
                 if normalized:
                     all_results.append(normalized)
+            successful_queries += 1
             logger.info(f"🔍 [{provider}] 关键词「{keywords}」→ {len(raw_results)} 条")
+        except BaiduSearchBlocked:
+            blocked_queries += 1
+            logger.warning(f"⚠️ [baidu] 关键词「{keywords}」→ 受阻（百度安全验证）")
         except Exception as e:
             logger.warning(f"⚠️ 搜索失败 [{keywords}]: {e}")
 
     # 同 link 去重
     unique = _deduplicate_candidates(all_results)
-    logger.info(f"🔍 搜索补充：{len(unique)} 条（来自 {len(queries)} 个 query）")
+    if successful_queries:
+        logger.info(f"🔍 搜索补充：{len(unique)} 条（来自 {successful_queries} 个成功 query）")
+    if blocked_queries:
+        logger.warning(f"⚠️ 百度搜索受阻：{blocked_queries} 个 query 返回安全验证页")
     return unique
 
 
@@ -587,10 +600,7 @@ def _normalize_search_result(raw: dict, *, section_hints: list[str] | None = Non
 
 
 def _search_baidu(keywords: str, max_results: int) -> list[dict]:
-    """
-    使用 requests + BeautifulSoup 搜索百度。
-    腾讯云内地节点可正常访问，无需额外依赖。
-    """
+    """Use the Baidu results page to collect candidate article links."""
     results: list[dict] = []
     encoded_kw = requests.utils.quote(keywords)
     url = f"https://www.baidu.com/s?wd={encoded_kw}&rn={max_results}"
@@ -603,8 +613,14 @@ def _search_baidu(keywords: str, max_results: int) -> list[dict]:
         "Accept-Language": "zh-CN,zh;q=0.9",
     }
     resp = requests.get(url, headers=headers, timeout=10)
+    final_url = urlsplit(resp.url)
+    soup = BeautifulSoup(resp.content, "html.parser")
+    if (
+        (final_url.hostname == "bioc-static.cdn.bcebos.com" and final_url.path == "/pages/ds_svcp.html")
+        or (soup.title and soup.title.get_text(strip=True) == "百度安全验证")
+    ):
+        raise BaiduSearchBlocked
     resp.raise_for_status()
-    soup = BeautifulSoup(resp.text, "html.parser")
 
     for item in soup.select(".result, .result-op")[:max_results]:
         title_el = item.select_one("h3 a") or item.select_one("a")
