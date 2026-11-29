@@ -15,6 +15,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from insightbot.article_freshness import extract_publication_date
 from insightbot.editorial_pipeline import (
     _build_publication_scope_summary,
     _call_global_screen_once,
@@ -215,6 +216,33 @@ class TestSearchCandidateNormalization:
         )
         assert result is not None
         assert result["link"] == "https://example.com/a%28b%29?q=hello+world"
+
+
+@pytest.mark.parametrize("related_markup", [
+    '<aside><meta name="pubdate" content="2026-11-29T09:00:00+08:00"></aside>',
+    '<script type="application/ld+json">{"@type":"NewsArticle",'
+    '"url":"/article?id=2","datePublished":"2026-11-29T09:00:00+08:00"}</script>',
+])
+def test_does_not_use_related_article_publication_date(related_markup):
+    assert extract_publication_date(related_markup, "https://example.com/article?id=1") is None
+
+
+def test_uses_structured_date_for_canonical_article():
+    html = """
+    <head>
+      <link rel="canonical" href="/article?id=1">
+      <script type="application/ld+json">
+        {"@graph":[
+          {"@type":"NewsArticle","url":"/article?id=2","datePublished":"2026-11-28T16:00:00Z"},
+          {"@type":"NewsArticle","mainEntityOfPage":{"@id":"/article?id=1#article"},
+           "datePublished":"2026-11-29T00:00:00Z"}
+        ]}
+      </script>
+    </head>
+    """
+    assert extract_publication_date(
+        html, "https://example.com/article?id=1&utm_source=baidu"
+    ) == datetime.fromisoformat("2026-11-29T00:00:00+00:00")
 
 
 def test_daily_brief_checks_original_publication_times(silent_logger, caplog):
