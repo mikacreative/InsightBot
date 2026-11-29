@@ -1,18 +1,17 @@
 """
 Editorial Pipeline — 双阶段编辑流水线
 
-Stage 1: build_global_candidates   — 聚合所有 RSS 候选，形成统一候选池
+Stage 1: build_global_candidates   — 聚合 RSS 和搜索结果并校验原文发布日期
 Stage 2: screen_global_candidates   — 全局初筛，站在"总编辑"视角做一轮精选
 Stage 3: assign_candidates_to_categories — 单归属板块分配
 Stage 4: select_for_category       — AI 板块终筛与最终标题/摘要
 """
 
-from datetime import datetime
-
 import re
 import time
 import uuid
-from datetime import timedelta
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 from html import unescape
 from typing import Any
 
@@ -22,6 +21,7 @@ from bs4 import BeautifulSoup
 
 from .ai import chat_completion
 from .ai_json import extract_json_object
+from .article_freshness import fetch_publication_date
 from .smart_brief_runner import (
     _clean_text,
     _deduplicate_candidates,
@@ -37,6 +37,8 @@ from .smart_brief_runner import (
 FEED_FETCH_TIMEOUT_S = 15
 MAX_RETRIES = 3
 RETRY_DELAY_S = 5
+PUBLICATION_WINDOW = timedelta(hours=24)
+PUBLICATION_CHECK_WORKERS = 12
 
 DEFAULT_GLOBAL_SELECTION_SETTINGS = {
     "max_selected_items": 10,
@@ -575,7 +577,7 @@ def _normalize_search_result(raw: dict, *, section_hints: list[str] | None = Non
         "title": f"[搜索] {title}",
         "link": link,
         "summary": snippet,
-        "published_at": "",                              # 搜索结果无时间
+        "published_at": "",
         "source_url": link,
         "source_name": source_name,
         "source_category_hint": (section_hints or [""])[0] if section_hints else "",
@@ -690,11 +692,38 @@ def _extract_entry_image(entry) -> str:
     return ""
 
 
+def _filter_recent_candidates(candidates: list[dict], *, as_of: datetime, logger) -> list[dict]:
+    if not candidates:
+        return []
+
+    cutoff = as_of - PUBLICATION_WINDOW
+    recent = []
+    old = future = unverified = 0
+    with ThreadPoolExecutor(max_workers=PUBLICATION_CHECK_WORKERS) as pool:
+        dates = pool.map(fetch_publication_date, (candidate["link"] for candidate in candidates))
+        for candidate, published in zip(candidates, dates):
+            if published is None:
+                unverified += 1
+            elif published < cutoff:
+                old += 1
+            elif published > as_of:
+                future += 1
+            else:
+                recent.append({**candidate, "published_at": published.isoformat()})
+
+    logger.info(
+        f"🕒 原文时效校验：通过 {len(recent)}，超出24小时 {old}，"
+        f"发布日期在未来 {future}，发布日期无法核实 {unverified}"
+    )
+    return recent
+
+
 def build_global_candidates(*, config: dict, logger) -> list[dict]:
     """
     聚合所有板块 RSS 源 + 搜索结果，形成统一候选池（GlobalCandidate 列表）。
-    只做工程清洗，不做板块判断。
+    只有原文发布日期在过去 24 小时内的文章才进入候选池。
     """
+    as_of = datetime.now(timezone.utc)
     all_candidates: list[dict] = []
     rss_sources = _get_rss_sources(config)
 
@@ -717,12 +746,6 @@ def build_global_candidates(*, config: dict, logger) -> list[dict]:
         try:
             feed = _parse_feed_url(url)
             for entry in feed.entries:
-                # 时间窗过滤：24h 以内
-                if hasattr(entry, "published_parsed") and entry.published_parsed:
-                    dt = datetime.fromtimestamp(time.mktime(entry.published_parsed))
-                    if datetime.now() - dt > timedelta(hours=24):
-                        continue
-
                 summary = _extract_entry_summary(entry)
                 candidate_id = str(uuid.uuid5(uuid.NAMESPACE_URL, entry.link or entry.title))
 
@@ -731,7 +754,6 @@ def build_global_candidates(*, config: dict, logger) -> list[dict]:
                     "title": f"[RSS] {entry.title}",
                     "link": entry.link,
                     "summary": summary,
-                    "published_at": getattr(entry, "published", ""),
                     "source_url": entry.link,
                     "source_name": getattr(entry, "author_detail", {}).get("name", url),
                     "source_category_hint": section_hints[0] if section_hints else "",
@@ -742,7 +764,6 @@ def build_global_candidates(*, config: dict, logger) -> list[dict]:
         except Exception as e:
             logger.warning(f"⚠️ 全局抓取失败 [{url}]: {e}")
 
-    # 搜索补充（并行）
     search_candidates = search_global_candidates(config=config, logger=logger)
     all_candidates.extend(search_candidates)
 
@@ -751,11 +772,11 @@ def build_global_candidates(*, config: dict, logger) -> list[dict]:
     rss_count = sum(1 for c in all_candidates if c.get("source_type") != "search")
     search_count = len(all_candidates) - rss_count
     logger.info(
-        f"📦 全局候选池：RSS {rss_count} + 搜索 {search_count} = "
+        f"📦 时效校验前：RSS {rss_count} + 搜索 {search_count} = "
         f"去重后 {len(unique_candidates)} 条"
     )
 
-    return unique_candidates
+    return _filter_recent_candidates(unique_candidates, as_of=as_of, logger=logger)
 
 
 # ---------- Stage 2: Screen Global Candidates ----------

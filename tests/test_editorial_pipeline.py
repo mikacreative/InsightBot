@@ -9,19 +9,13 @@ test_editorial_pipeline.py — insightbot.editorial_pipeline 核心逻辑测试
   - run_editorial_pipeline — 完整流水线编排、灰度开关
 """
 import json
-import sys
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-# Mock feedparser and requests before importing editorial_pipeline
-# (editorial_pipeline imports them at module level)
-_mock_feedparser = MagicMock()
-_mock_requests = MagicMock()
-sys.modules['feedparser'] = _mock_feedparser
-sys.modules['requests'] = _mock_requests
-
+from insightbot.article_freshness import extract_publication_date
 from insightbot.editorial_pipeline import (
     _build_publication_scope_summary,
     _call_global_screen_once,
@@ -126,6 +120,12 @@ def _editorial_config():
 class TestBuildGlobalCandidates:
     """测试全局候选池构建：RSS抓取 + 24h时效过滤 + 链接去重"""
 
+    @pytest.fixture(autouse=True)
+    def article_date(self):
+        with patch("insightbot.editorial_pipeline.fetch_publication_date") as fetch:
+            fetch.return_value = datetime.now(timezone.utc) - timedelta(hours=1)
+            yield fetch
+
     def test_aggregates_all_feed_sources(self, silent_logger):
         """所有板块的RSS源都应该被汇总到统一候选池"""
         entry1 = _make_entry("营销文章", "https://example.com/marketing-1", hours_ago=1)
@@ -155,9 +155,10 @@ class TestBuildGlobalCandidates:
         links = [c["link"] for c in candidates]
         assert "https://example.com/recent" in links
 
-    def test_stale_entries_are_excluded(self, silent_logger):
+    def test_stale_entries_are_excluded(self, silent_logger, article_date):
         """超过24小时的条目应该被过滤"""
         entry = _make_entry("过期文章", "https://example.com/stale", hours_ago=30)
+        article_date.return_value = datetime.now(timezone.utc) - timedelta(hours=30)
         with patch("insightbot.editorial_pipeline._parse_feed_url", return_value=_make_feed([entry])):
             candidates = build_global_candidates(
                 config=_editorial_config(), logger=silent_logger
@@ -215,6 +216,128 @@ class TestSearchCandidateNormalization:
         )
         assert result is not None
         assert result["link"] == "https://example.com/a%28b%29?q=hello+world"
+
+
+@pytest.mark.parametrize("related_markup", [
+    '<aside><meta name="pubdate" content="2026-11-29T09:00:00+08:00"></aside>',
+    '<script type="application/ld+json">{"@type":"NewsArticle",'
+    '"url":"/article?id=2","datePublished":"2026-11-29T09:00:00+08:00"}</script>',
+])
+def test_does_not_use_related_article_publication_date(related_markup):
+    assert extract_publication_date(related_markup, "https://example.com/article?id=1") is None
+
+
+def test_uses_structured_date_for_canonical_article():
+    html = """
+    <head>
+      <link rel="canonical" href="/article?id=1">
+      <script type="application/ld+json">
+        {"@graph":[
+          {"@type":"NewsArticle","url":"/article?id=2","datePublished":"2026-11-28T16:00:00Z"},
+          {"@type":"NewsArticle","mainEntityOfPage":{"@id":"/article?id=1#article"},
+           "datePublished":"2026-11-29T00:00:00Z"}
+        ]}
+      </script>
+    </head>
+    """
+    assert extract_publication_date(
+        html, "https://example.com/article?id=1&utm_source=baidu"
+    ) == datetime.fromisoformat("2026-11-29T00:00:00+00:00")
+
+
+def test_daily_brief_checks_original_publication_times(silent_logger, caplog):
+    as_of = datetime.fromisoformat("2026-11-29T10:00:00+08:00")
+    jiemian_redirect = (
+        "http://www.baidu.com/link?url=iWvknhL_NxPKH1J20s43ZlcGwdSu6r7Zfrugky6e4HaU"
+        "-0udtXrWWa0eYVJAujoFSyli_5THfsxM4rPD8qOEEa"
+    )
+    sina_redirect = (
+        "http://www.baidu.com/link?url=M5gszO4EPk2siWRZTbvw7vKCnubZCSpQWZspk34yJT932Y_pdjZHjFNet"
+        "6j2YLglqZoUFMgp7imunegZ8R6ECZ4xvgnSGyj8yNI61Vb9I1Jf95fdzMxUbsLRmRyTDXFf"
+    )
+    jiemian = "https://www.jiemian.com/article/12185993.html"
+    sina = "https://news.sina.cn/sx/2024-01-22/detail-inaekwyw4984114.d.html"
+    fresh = "https://example.com/exactly-24-hours"
+    modified_only = "https://example.com/2026-11-29/undated"
+    future = "https://example.com/future"
+    older = "https://example.com/just-too-old"
+    fresh_search = "https://example.com/fresh-search"
+    fresh_without_rss_date = "https://example.com/fresh-without-rss-date"
+    inaccessible = "https://example.com/unavailable"
+    pages = {
+        jiemian_redirect: (jiemian,
+            '<div class="article-view"><div class="article-info"><p class="info-s">'
+            '<span>2024/12/30 12:30</span></p></div></div>'),
+        sina_redirect: (sina,
+            '<meta property="article:published_time" content="2024-01-22 16:51:00">'),
+        fresh: (fresh,
+            '<script type="application/ld+json">{"@type":"NewsArticle",'
+            '"datePublished":"2026-11-28T02:00:00Z"}</script>'),
+        modified_only: (modified_only,
+            '<meta property="article:modified_time" content="2026-11-29T09:00:00+08:00">'
+            '<article><time>2026-11-29 09:00</time><aside>'
+            '<time itemprop="datePublished" datetime="2026-11-29T09:00:00+08:00"></time>'
+            '</aside></article>'),
+        future: (future,
+            '<article><time itemprop="datePublished" '
+            'datetime="2026-11-29T10:01:00+08:00"></time></article>'),
+        older: (older,
+            '<meta property="article:published_time" content="2026-11-28T09:59:59+08:00">'),
+        fresh_search: (fresh_search,
+            '<meta property="og:published_time" content="2026-11-29T00:00:00Z">'),
+        fresh_without_rss_date: (fresh_without_rss_date,
+            '<article><time itemprop="datePublished" '
+            'datetime="2026-11-29T09:30:00+08:00"></time></article>'),
+    }
+
+    def article_response(url, **_kwargs):
+        if url == inaccessible:
+            return SimpleNamespace(status_code=403, url=url, text="")
+        original_url, html = pages[url]
+        return SimpleNamespace(status_code=200, url=original_url, text=html)
+
+    recent_rss = _make_entry("RSS entry without pubDate", fresh_without_rss_date)
+    del recent_rss.published_parsed
+    del recent_rss.published
+    rss_entries = [
+        _make_entry("Right at the 24h cutoff", fresh),
+        _make_entry("Old original with a fresh RSS timestamp", sina_redirect),
+        _make_entry("Only modified time is known", modified_only),
+        _make_entry("Future publication time", future),
+        _make_entry("One second older than 24 hours", older),
+        _make_entry("Original page unavailable", inaccessible),
+        recent_rss,
+    ]
+    baidu_results = [
+        {"title": "十位广告大咖心中的年度最佳案例", "link": jiemian_redirect, "source": "baidu"},
+        {"title": "李燕：AIGC重塑企业数字营销战略", "link": sina_redirect, "source": "baidu"},
+        {"title": "Only modified time is known", "link": modified_only, "source": "baidu"},
+        {"title": "Fresh article from Baidu", "link": fresh_search, "source": "baidu"},
+    ]
+    config = _editorial_config()
+    config["sources"]["search"] = {
+        "enabled": True, "provider": "baidu", "queries": [{"keywords": "营销"}],
+    }
+    with (
+        patch("insightbot.editorial_pipeline.datetime", wraps=datetime) as clock,
+        patch("insightbot.editorial_pipeline._parse_feed_url", return_value=_make_feed(rss_entries)),
+        patch("insightbot.editorial_pipeline._search_baidu", return_value=baidu_results),
+        patch("insightbot.safe_http.safe_get", side_effect=article_response) as get_article,
+    ):
+        clock.now.side_effect = lambda tz=None: (
+            as_of.astimezone(tz) if tz else as_of.replace(tzinfo=None)
+        )
+        candidates = build_global_candidates(config=config, logger=silent_logger)
+
+    assert [c["link"] for c in candidates] == [fresh, fresh_without_rss_date, fresh_search]
+    assert datetime.fromisoformat(candidates[0]["published_at"]) == datetime.fromisoformat(
+        "2026-11-28T02:00:00+00:00"
+    )
+    assert {call.args[0] for call in get_article.call_args_list} == {*pages, inaccessible}
+    assert get_article.call_count == len(pages) + 1
+    assert "超出24小时 3" in caplog.text
+    assert "发布日期在未来 1" in caplog.text
+    assert "发布日期无法核实 2" in caplog.text
 
 
 # ---------- Stage 2: screen_global_candidates ----------
