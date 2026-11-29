@@ -10,12 +10,13 @@ test_editorial_pipeline.py — insightbot.editorial_pipeline 核心逻辑测试
 """
 import json
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from insightbot.article_freshness import extract_publication_date
+from insightbot.article_freshness import extract_publication_date, fetch_publication_date
 from insightbot.editorial_pipeline import (
     _build_publication_scope_summary,
     _call_global_screen_once,
@@ -33,6 +34,7 @@ from insightbot.editorial_pipeline import (
     build_global_candidates,
     run_editorial_pipeline,
     screen_global_candidates,
+    search_global_candidates,
     select_for_category,
 )
 
@@ -218,6 +220,37 @@ class TestSearchCandidateNormalization:
         assert result["link"] == "https://example.com/a%28b%29?q=hello+world"
 
 
+@pytest.mark.parametrize("second_blocked", [True, False])
+def test_baidu_distinguishes_security_page_from_empty_search(
+    second_blocked, silent_logger, caplog
+):
+    challenge = '<meta charset="utf-8"><title>百度安全验证</title>'.encode("utf-8")
+    empty = b'<title>Baidu Search</title><div id="content_left"></div>'
+
+    def response(url, content):
+        return SimpleNamespace(
+            url=url, content=content, text=content.decode("iso-8859-1"),
+            raise_for_status=lambda: None,
+        )
+
+    config = _editorial_config()
+    config["sources"]["search"] = {
+        "enabled": True, "provider": "baidu",
+        "queries": [{"keywords": "广告公司 公关公司 营销 案例"}, {"keywords": "AI 数字营销"}],
+    }
+    with patch("insightbot.editorial_pipeline.requests.get", side_effect=[
+        response("https://bioc-static.cdn.bcebos.com/pages/ds_svcp.html", b"<title>Check</title>"),
+        response("https://www.baidu.com/s", challenge if second_blocked else empty),
+    ]):
+        assert search_global_candidates(config=config, logger=silent_logger) == []
+
+    assert "关键词「广告公司 公关公司 营销 案例」→ 受阻" in caplog.text
+    assert ("关键词「AI 数字营销」→ 受阻" in caplog.text) is second_blocked
+    assert ("关键词「AI 数字营销」→ 0 条" in caplog.text) is not second_blocked
+    assert ("搜索补充：0 条" in caplog.text) is not second_blocked
+    assert f"百度搜索受阻：{2 if second_blocked else 1} 个 query" in caplog.text
+
+
 @pytest.mark.parametrize("related_markup", [
     '<aside><meta name="pubdate" content="2026-11-29T09:00:00+08:00"></aside>',
     '<script type="application/ld+json">{"@type":"NewsArticle",'
@@ -243,6 +276,133 @@ def test_uses_structured_date_for_canonical_article():
     assert extract_publication_date(
         html, "https://example.com/article?id=1&utm_source=baidu"
     ) == datetime.fromisoformat("2026-11-29T00:00:00+00:00")
+
+
+def _woshipm_article_html(published: str, *, byline_date: str | None = None) -> str:
+    return f"""
+    <head><script type="application/ld+json">
+    {{
+        "@context": "https://schema.org",
+        "@type": "Article",
+        "name": "An article with "unescaped quotes"",
+        "datePublished": "{published}",
+        "commentCount": 0,
+        "interactionStatistic": {{"@type": "InteractionCounter"}}
+    }}
+    </script></head>
+    <div class="article--wrapper">
+      <div class="artilce--meta2"><div class="meta--sup">
+        <time>{byline_date or published[:10]}</time>
+      </div></div>
+    </div>
+    """
+
+
+@pytest.mark.parametrize(("url", "html"), [
+    ("https://www.gov.cn/zhengce/202611/content_7087544.htm",
+     '<head><meta name="lastmodifiedtime" content="2026-11-29-13:18:00"></head>'),
+    ("https://example.com/zhengce/202611/content_7087544.htm",
+     '<head><meta name="firstpublishedtime" content="2026-11-29-13:18:00"></head>'),
+    ("https://www.chinanews.com.cn/index.html",
+     '<div id="BaiduSpider"><span id="pubtime_baidu">2026-11-29 21:52:13</span></div>'),
+    ("https://www.meihua.info/shots/7108364353553408",
+     '<aside><div class="shots-info-content"><div class="title-group"><div class="info">'
+     '<span class="info-item"><span>2026-11-29</span></span></div></div></div></aside>'),
+    ("https://www.meihua.info/article/7104823688496128",
+     '<aside><article class="article-detail"><header><div class="subinfo"><span class="info">'
+     '<span class="info-item"><span>2026-11-23</span></span></span></div></header>'
+     '</article></aside>'),
+    ("https://www.woshipm.com/ai/6502309.html",
+     _woshipm_article_html("2026-11-27T17:11:20", byline_date="2026-11-29")),
+])
+def test_publisher_date_fallback_requires_primary_article_evidence(url, html):
+    assert extract_publication_date(html, url) is None
+
+
+def test_extracts_meihua_article_publication_date():
+    html = (
+        '<article class="article-detail"><header><div class="subinfo">'
+        '<span class="info"><span class="info-item"><span>2026-11-23</span></span></span>'
+        '</div></header></article>'
+    )
+    assert extract_publication_date(
+        html, "https://www.meihua.info/article/7104823688496128"
+    ) == datetime.fromisoformat("2026-11-23T00:00:00+08:00")
+
+
+def test_fetch_publication_date_sends_browser_headers_and_parses_raw_bytes():
+    raw_html = (
+        '<meta charset="utf-8">'
+        '<meta property="article:published_time" content="2026-11-29T09:30:00+08:00">'
+        '<title>中文标题</title>'
+    ).encode("utf-8")
+    response = SimpleNamespace(
+        status_code=200,
+        url="https://example.com/post",
+        content=raw_html,
+        text="garbled-iso-8859-1",
+    )
+    with patch("insightbot.safe_http.safe_get", return_value=response) as get_article:
+        published = fetch_publication_date("https://example.com/post")
+
+    assert published == datetime.fromisoformat("2026-11-29T09:30:00+08:00")
+    headers = get_article.call_args.kwargs["headers"]
+    assert "Mozilla/5.0" in headers["User-Agent"]
+
+
+def test_daily_brief_replays_all_missed_publisher_dates(silent_logger, caplog):
+    fixture_path = Path(__file__).with_name("fixtures") / "publication_date_replay_2026-11-29.json"
+    replay = json.loads(fixture_path.read_text(encoding="utf-8"))
+    as_of = datetime.fromisoformat(replay["window_end"])
+    templates = {
+        "chinanews": '<div id="BaiduSpider"><span id="pubtime_baidu">{}</span></div>',
+        "gov": '<head><meta name="firstpublishedtime" content="{}"></head>',
+        "meihua": '<div class="shots-info-content"><div class="title-group"><div class="info">'
+                  '<span class="info-item"><span>{}</span></span></div></div></div>',
+    }
+    formats = {
+        "chinanews": "%Y-%m-%d %H:%M:%S",
+        "gov": "%Y-%m-%d-%H:%M:%S",
+        "meihua": "%Y-%m-%d",
+        "woshipm": "%Y-%m-%dT%H:%M:%S",
+    }
+    articles = {}
+    eligible = {}
+    for publisher, pages in replay["pages"].items():
+        for url, date in pages.items():
+            if publisher == "woshipm":
+                articles[url] = _woshipm_article_html(date)
+            else:
+                articles[url] = templates[publisher].format(date)
+            published = datetime.strptime(date, formats[publisher]).replace(tzinfo=as_of.tzinfo)
+            if as_of - timedelta(hours=24) <= published <= as_of:
+                eligible[url] = published
+    assert len(articles) == 79 and len(eligible) == 42
+    articles.update({
+        "https://www.jiemian.com/article/12185993.html":
+            '<div class="article-view"><div class="article-info"><p class="info-s">'
+            '<span>2024/12/30 12:30</span></p></div></div>',
+        "https://news.sina.cn/sx/2024-01-22/detail-inaekwyw4984114.d.html":
+            '<head><meta property="article:published_time" content="2024-01-22 16:51:00"></head>',
+    })
+
+    def article_response(url, **_kwargs):
+        return SimpleNamespace(status_code=200, url=url, text=articles[url])
+
+    config = _editorial_config()
+    config["sources"]["rss"] = [{"id": "replay", "url": "https://example.com/replay.xml"}]
+    with (
+        patch("insightbot.editorial_pipeline.datetime", wraps=datetime) as clock,
+        patch("insightbot.editorial_pipeline._parse_feed_url",
+              return_value=_make_feed([_make_entry(url, url) for url in articles])),
+        patch("insightbot.safe_http.safe_get", side_effect=article_response),
+    ):
+        clock.now.return_value = as_of
+        candidates = build_global_candidates(config=config, logger=silent_logger)
+
+    assert {c["link"]: datetime.fromisoformat(c["published_at"]) for c in candidates} == eligible
+    assert "超出24小时 39" in caplog.text
+    assert "发布日期无法核实 0" in caplog.text
 
 
 def test_daily_brief_checks_original_publication_times(silent_logger, caplog):
@@ -338,6 +498,7 @@ def test_daily_brief_checks_original_publication_times(silent_logger, caplog):
     assert "超出24小时 3" in caplog.text
     assert "发布日期在未来 1" in caplog.text
     assert "发布日期无法核实 2" in caplog.text
+    assert "发布日期无法核实域名分布（前10）：example.com:2" in caplog.text
 
 
 # ---------- Stage 2: screen_global_candidates ----------

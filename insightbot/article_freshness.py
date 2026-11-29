@@ -1,6 +1,7 @@
 """Read original publication dates from article pages."""
 
 import json
+import re
 from datetime import datetime
 from urllib.parse import parse_qsl, urljoin, urlsplit
 from zoneinfo import ZoneInfo
@@ -21,12 +22,29 @@ _ARTICLE_TYPES = {
     "Article", "NewsArticle", "BlogPosting", "Report", "ReportageNewsArticle",
     "AnalysisNewsArticle", "OpinionNewsArticle",
 }
+_WOSHIPM_ARTICLE_SCHEMA = re.compile(
+    r'^\s*\{\s*"@context"\s*:\s*"https?://schema\.org/?"\s*,\s*"@type"\s*:\s*"Article"\s*,'
+)
+_WOSHIPM_PUBLISHED_LINE = re.compile(
+    r'^[ \t]*"datePublished"[ \t]*:[ \t]*"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})"'
+    r'[ \t]*,[ \t]*\r?\n[ \t]*"commentCount"[ \t]*:',
+    re.MULTILINE,
+)
+_ARTICLE_FETCH_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+    ),
+    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+}
+_HYPHEN_DATE_TIME = re.compile(r"^(\d{4}-\d{2}-\d{2})-(\d{2}:\d{2}(?::\d{2})?)$")
 
 
 def _parse_publication_date(value: object) -> datetime | None:
     if not isinstance(value, str):
         return None
     value = value.strip()
+    value = _HYPHEN_DATE_TIME.sub(r"\1 \2", value)
     if value.endswith("Z"):
         value = value[:-1] + "+00:00"
     try:
@@ -89,7 +107,78 @@ def _structured_publication_dates(soup: BeautifulSoup, url: str) -> set[datetime
     return dates
 
 
-def extract_publication_date(html: str, url: str) -> datetime | None:
+def _woshipm_publication_date(soup: BeautifulSoup) -> datetime | None:
+    bylines = soup.select(".article--wrapper .artilce--meta2 .meta--sup > time", limit=2)
+    if len(bylines) != 1 or bylines[0].find_parent(_NON_ARTICLE_REGIONS):
+        return None
+    byline = bylines[0]
+    byline_date = _parse_publication_date(byline.get("datetime") or byline.get_text(strip=True))
+    if byline_date is None or byline.get("datetime"):
+        return byline_date
+
+    # A headline may contain unescaped quotes in this publisher's Article JSON-LD.
+    # Recover the timestamp only from that template and corroborate its day in the byline.
+    exact_dates = set()
+    for script in soup.select('head script[type="application/ld+json"]'):
+        markup = script.get_text()
+        if not _WOSHIPM_ARTICLE_SCHEMA.match(markup):
+            continue
+        if re.search(r'"(?:mainEntityOfPage|url|@id)"\s*:', markup):
+            continue
+        try:
+            json.loads(markup)
+        except (ValueError, RecursionError):
+            times = _WOSHIPM_PUBLISHED_LINE.findall(markup)
+            if len(times) > 1:
+                return None
+            if len(times) == 1:
+                published = _parse_publication_date(times[0])
+                if published is not None:
+                    exact_dates.add(published)
+    if not exact_dates:
+        return byline_date
+    if len(exact_dates) != 1:
+        return None
+    published = next(iter(exact_dates))
+    return published if published.date() == byline_date.date() else None
+
+
+def _publisher_publication_date(soup: BeautifulSoup, url: str) -> datetime | None:
+    page = urlsplit(url)
+    if page.hostname in {"www.chinanews.com.cn", "chinanews.com.cn"} and re.fullmatch(
+        r"/[^/]+/\d{4}/\d{2}-\d{2}/\d+\.shtml", page.path
+    ):
+        selector = "#BaiduSpider #pubtime_baidu"
+    elif page.hostname in {"www.gov.cn", "gov.cn"} and re.fullmatch(
+        r"/(?:zhengce|gongbao)/(?:[^/]+/)*content_\d+\.html?", page.path
+    ):
+        selector = 'head meta[name="firstpublishedtime" i]'
+    elif page.hostname in {"www.meihua.info", "meihua.info"} and re.fullmatch(
+        r"/shots/\d+/?", page.path
+    ):
+        selector = ".shots-info-content .title-group .info > .info-item > span"
+    elif page.hostname in {"www.meihua.info", "meihua.info"} and re.fullmatch(
+        r"/article/\d+/?", page.path
+    ):
+        selector = "article.article-detail > header .subinfo .info > .info-item > span"
+    elif page.hostname in {"www.woshipm.com", "woshipm.com"} and re.fullmatch(
+        r"/[^/]+/\d+\.html", page.path
+    ):
+        return _woshipm_publication_date(soup)
+    else:
+        return None
+
+    dates = set()
+    for tag in soup.select(selector):
+        if tag.find_parent(_NON_ARTICLE_REGIONS):
+            continue
+        published = _parse_publication_date(tag.get("content") or tag.get_text(strip=True))
+        if published is not None:
+            dates.add(published)
+    return next(iter(dates)) if len(dates) == 1 else None
+
+
+def extract_publication_date(html: str | bytes, url: str) -> datetime | None:
     soup = BeautifulSoup(html, "html.parser")
     meta_dates = [
         published
@@ -117,14 +206,18 @@ def extract_publication_date(html: str, url: str) -> datetime | None:
             if published is not None:
                 dates.add(published)
     # Related articles can carry their own dates. Require an unambiguous date.
-    return next(iter(dates)) if len(dates) == 1 else None
+    if dates:
+        return next(iter(dates)) if len(dates) == 1 else None
+    return _publisher_publication_date(soup, url)
 
 
 def fetch_publication_date(url: str) -> datetime | None:
     try:
-        response = safe_http.safe_get(url, timeout=6)
+        response = safe_http.safe_get(url, timeout=6, headers=_ARTICLE_FETCH_HEADERS)
     except (OSError, ValueError):
         return None
     if response.status_code != 200:
         return None
-    return extract_publication_date(response.text, response.url)
+    raw_content = getattr(response, "content", None)
+    html = raw_content if isinstance(raw_content, (bytes, bytearray)) else response.text
+    return extract_publication_date(html, response.url)
