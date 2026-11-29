@@ -16,7 +16,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from insightbot.article_freshness import extract_publication_date
+from insightbot.article_freshness import extract_publication_date, fetch_publication_date
 from insightbot.editorial_pipeline import (
     _build_publication_scope_summary,
     _call_global_screen_once,
@@ -308,11 +308,46 @@ def _woshipm_article_html(published: str, *, byline_date: str | None = None) -> 
     ("https://www.meihua.info/shots/7108364353553408",
      '<aside><div class="shots-info-content"><div class="title-group"><div class="info">'
      '<span class="info-item"><span>2026-11-29</span></span></div></div></div></aside>'),
+    ("https://www.meihua.info/article/7104823688496128",
+     '<aside><article class="article-detail"><header><div class="subinfo"><span class="info">'
+     '<span class="info-item"><span>2026-11-23</span></span></span></div></header>'
+     '</article></aside>'),
     ("https://www.woshipm.com/ai/6502309.html",
      _woshipm_article_html("2026-11-27T17:11:20", byline_date="2026-11-29")),
 ])
 def test_publisher_date_fallback_requires_primary_article_evidence(url, html):
     assert extract_publication_date(html, url) is None
+
+
+def test_extracts_meihua_article_publication_date():
+    html = (
+        '<article class="article-detail"><header><div class="subinfo">'
+        '<span class="info"><span class="info-item"><span>2026-11-23</span></span></span>'
+        '</div></header></article>'
+    )
+    assert extract_publication_date(
+        html, "https://www.meihua.info/article/7104823688496128"
+    ) == datetime.fromisoformat("2026-11-23T00:00:00+08:00")
+
+
+def test_fetch_publication_date_sends_browser_headers_and_parses_raw_bytes():
+    raw_html = (
+        '<meta charset="utf-8">'
+        '<meta property="article:published_time" content="2026-11-29T09:30:00+08:00">'
+        '<title>中文标题</title>'
+    ).encode("utf-8")
+    response = SimpleNamespace(
+        status_code=200,
+        url="https://example.com/post",
+        content=raw_html,
+        text="garbled-iso-8859-1",
+    )
+    with patch("insightbot.safe_http.safe_get", return_value=response) as get_article:
+        published = fetch_publication_date("https://example.com/post")
+
+    assert published == datetime.fromisoformat("2026-11-29T09:30:00+08:00")
+    headers = get_article.call_args.kwargs["headers"]
+    assert "Mozilla/5.0" in headers["User-Agent"]
 
 
 def test_daily_brief_replays_all_missed_publisher_dates(silent_logger, caplog):
@@ -463,6 +498,7 @@ def test_daily_brief_checks_original_publication_times(silent_logger, caplog):
     assert "超出24小时 3" in caplog.text
     assert "发布日期在未来 1" in caplog.text
     assert "发布日期无法核实 2" in caplog.text
+    assert "发布日期无法核实域名分布（前10）：example.com:2" in caplog.text
 
 
 # ---------- Stage 2: screen_global_candidates ----------

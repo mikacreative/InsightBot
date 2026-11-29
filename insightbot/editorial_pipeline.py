@@ -10,6 +10,7 @@ Stage 4: select_for_category       — AI 板块终筛与最终标题/摘要
 import re
 import time
 import uuid
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from html import unescape
@@ -715,11 +716,13 @@ def _filter_recent_candidates(candidates: list[dict], *, as_of: datetime, logger
     cutoff = as_of - PUBLICATION_WINDOW
     recent = []
     old = future = unverified = 0
+    unverified_hosts: Counter[str] = Counter()
     with ThreadPoolExecutor(max_workers=PUBLICATION_CHECK_WORKERS) as pool:
         dates = pool.map(fetch_publication_date, (candidate["link"] for candidate in candidates))
         for candidate, published in zip(candidates, dates):
             if published is None:
                 unverified += 1
+                unverified_hosts[(urlsplit(candidate["link"]).hostname or "unknown").lower()] += 1
             elif published < cutoff:
                 old += 1
             elif published > as_of:
@@ -731,6 +734,11 @@ def _filter_recent_candidates(candidates: list[dict], *, as_of: datetime, logger
         f"🕒 原文时效校验：通过 {len(recent)}，超出24小时 {old}，"
         f"发布日期在未来 {future}，发布日期无法核实 {unverified}"
     )
+    if unverified_hosts:
+        top_hosts = ", ".join(
+            f"{host}:{count}" for host, count in unverified_hosts.most_common(10)
+        )
+        logger.warning(f"⚠️ 发布日期无法核实域名分布（前10）：{top_hosts}")
     return recent
 
 

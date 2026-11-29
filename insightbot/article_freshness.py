@@ -30,12 +30,21 @@ _WOSHIPM_PUBLISHED_LINE = re.compile(
     r'[ \t]*,[ \t]*\r?\n[ \t]*"commentCount"[ \t]*:',
     re.MULTILINE,
 )
+_ARTICLE_FETCH_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+    ),
+    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+}
+_HYPHEN_DATE_TIME = re.compile(r"^(\d{4}-\d{2}-\d{2})-(\d{2}:\d{2}(?::\d{2})?)$")
 
 
 def _parse_publication_date(value: object) -> datetime | None:
     if not isinstance(value, str):
         return None
     value = value.strip()
+    value = _HYPHEN_DATE_TIME.sub(r"\1 \2", value)
     if value.endswith("Z"):
         value = value[:-1] + "+00:00"
     try:
@@ -148,6 +157,10 @@ def _publisher_publication_date(soup: BeautifulSoup, url: str) -> datetime | Non
         r"/shots/\d+/?", page.path
     ):
         selector = ".shots-info-content .title-group .info > .info-item > span"
+    elif page.hostname in {"www.meihua.info", "meihua.info"} and re.fullmatch(
+        r"/article/\d+/?", page.path
+    ):
+        selector = "article.article-detail > header .subinfo .info > .info-item > span"
     elif page.hostname in {"www.woshipm.com", "woshipm.com"} and re.fullmatch(
         r"/[^/]+/\d+\.html", page.path
     ):
@@ -165,7 +178,7 @@ def _publisher_publication_date(soup: BeautifulSoup, url: str) -> datetime | Non
     return next(iter(dates)) if len(dates) == 1 else None
 
 
-def extract_publication_date(html: str, url: str) -> datetime | None:
+def extract_publication_date(html: str | bytes, url: str) -> datetime | None:
     soup = BeautifulSoup(html, "html.parser")
     meta_dates = [
         published
@@ -200,9 +213,11 @@ def extract_publication_date(html: str, url: str) -> datetime | None:
 
 def fetch_publication_date(url: str) -> datetime | None:
     try:
-        response = safe_http.safe_get(url, timeout=6)
+        response = safe_http.safe_get(url, timeout=6, headers=_ARTICLE_FETCH_HEADERS)
     except (OSError, ValueError):
         return None
     if response.status_code != 200:
         return None
-    return extract_publication_date(response.text, response.url)
+    raw_content = getattr(response, "content", None)
+    html = raw_content if isinstance(raw_content, (bytes, bytearray)) else response.text
+    return extract_publication_date(html, response.url)
