@@ -1,8 +1,12 @@
 """Read original publication dates from article pages."""
 
+import calendar
 import json
 import re
-from datetime import datetime
+import time
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from typing import Any
 from urllib.parse import parse_qsl, urljoin, urlsplit
 from zoneinfo import ZoneInfo
 
@@ -38,6 +42,7 @@ _ARTICLE_FETCH_HEADERS = {
     "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
 }
 _HYPHEN_DATE_TIME = re.compile(r"^(\d{4}-\d{2}-\d{2})-(\d{2}:\d{2}(?::\d{2})?)$")
+_SPACED_TZ_OFFSET = re.compile(r"\s+([+-]\d{2}):?(\d{2})$")
 
 
 def _parse_publication_date(value: object) -> datetime | None:
@@ -45,6 +50,7 @@ def _parse_publication_date(value: object) -> datetime | None:
         return None
     value = value.strip()
     value = _HYPHEN_DATE_TIME.sub(r"\1 \2", value)
+    value = _SPACED_TZ_OFFSET.sub(r"\1:\2", value)
     if value.endswith("Z"):
         value = value[:-1] + "+00:00"
     try:
@@ -53,6 +59,53 @@ def _parse_publication_date(value: object) -> datetime | None:
         return None
     # A date without a time is only as fresh as the start of that day.
     return published if published.tzinfo else published.replace(tzinfo=_BRIEF_TIMEZONE)
+
+
+def parse_rss_date(value: object) -> datetime | None:
+    """Parse an RSS/Atom publication timestamp string with timezone awareness."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    parsed = _parse_publication_date(text)
+    if parsed is not None:
+        return parsed
+    try:
+        parsed = parsedate_to_datetime(text)
+    except (TypeError, ValueError, IndexError):
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=_BRIEF_TIMEZONE)
+
+
+def _parsed_struct_to_utc(value: object) -> datetime | None:
+    if not isinstance(value, (time.struct_time, tuple)) or len(value) < 6:
+        return None
+    try:
+        return datetime.fromtimestamp(calendar.timegm(value[:9]), tz=timezone.utc)
+    except (OverflowError, OSError, TypeError, ValueError):
+        return None
+
+
+def extract_rss_publication_date(entry: Any) -> datetime | None:
+    """Extract publication timestamp from a feedparser entry."""
+    for attr in ("published",):
+        raw = getattr(entry, attr, None)
+        if isinstance(raw, str):
+            parsed = parse_rss_date(raw)
+            if parsed is not None:
+                return parsed
+    for attr in ("published_parsed",):
+        parsed = _parsed_struct_to_utc(getattr(entry, attr, None))
+        if parsed is not None:
+            return parsed
+    for attr in ("updated",):
+        raw = getattr(entry, attr, None)
+        if isinstance(raw, str):
+            parsed = parse_rss_date(raw)
+            if parsed is not None:
+                return parsed
+    return _parsed_struct_to_utc(getattr(entry, "updated_parsed", None))
 
 
 def _page_identity(url: str, *, base: str) -> tuple | None:
@@ -198,9 +251,15 @@ def extract_publication_date(html: str | bytes, url: str) -> datetime | None:
     dates = _structured_publication_dates(soup, url)
     articles = soup.find_all("article", limit=2)
     if len(articles) == 1:
-        for node in articles[0].select(_ARTICLE_PUBLICATION):
-            if node.find_parent(_NON_ARTICLE_REGIONS):
+        article = articles[0]
+        for node in article.select(_ARTICLE_PUBLICATION):
+            if node.find_parent(("footer", "nav")):
                 continue
+            aside = node.find_parent("aside")
+            if aside is not None:
+                header = aside.find_parent("header")
+                if not (header and (header is article or article in header.parents)):
+                    continue
             value = node.get("datetime") or node.get("content") or node.get_text(strip=True)
             published = _parse_publication_date(value)
             if published is not None:
