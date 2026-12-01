@@ -539,6 +539,9 @@ def test_parse_rss_publication_date_formats():
     assert parse_rss_date("Fri, 27 Nov 2026 08:51:42 GMT") == datetime.fromisoformat(
         "2026-11-27T08:51:42+00:00"
     )
+    assert parse_rss_date("Sun, 29 Nov 2026 04:00:00 -0000") == datetime(
+        2026, 11, 29, 4, 0, 0, tzinfo=timezone.utc
+    )
 
     entry = SimpleNamespace(
         published="",

@@ -43,6 +43,7 @@ _ARTICLE_FETCH_HEADERS = {
 }
 _HYPHEN_DATE_TIME = re.compile(r"^(\d{4}-\d{2}-\d{2})-(\d{2}:\d{2}(?::\d{2})?)$")
 _SPACED_TZ_OFFSET = re.compile(r"\s+([+-]\d{2}):?(\d{2})$")
+_RFC2822_UTC_UNKNOWN_OFFSET = re.compile(r"(?:^|\s)-0000$")
 
 
 def _parse_publication_date(value: object) -> datetime | None:
@@ -75,7 +76,11 @@ def parse_rss_date(value: object) -> datetime | None:
         parsed = parsedate_to_datetime(text)
     except (TypeError, ValueError, IndexError):
         return None
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=_BRIEF_TIMEZONE)
+    if parsed.tzinfo is not None:
+        return parsed
+    if _RFC2822_UTC_UNKNOWN_OFFSET.search(text):
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.replace(tzinfo=_BRIEF_TIMEZONE)
 
 
 def _parsed_struct_to_utc(value: object) -> datetime | None:
