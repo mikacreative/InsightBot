@@ -9,6 +9,7 @@ test_editorial_pipeline.py — insightbot.editorial_pipeline 核心逻辑测试
   - run_editorial_pipeline — 完整流水线编排、灰度开关
 """
 import json
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,7 +17,12 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from insightbot.article_freshness import extract_publication_date, fetch_publication_date
+from insightbot.article_freshness import (
+    extract_publication_date,
+    extract_rss_publication_date,
+    fetch_publication_date,
+    parse_rss_date,
+)
 from insightbot.editorial_pipeline import (
     _build_publication_scope_summary,
     _call_global_screen_once,
@@ -47,7 +53,7 @@ def _make_entry(title: str, link: str, hours_ago: float = 1.0, author: str = "Te
     entry.link = link
     entry.summary = f"{title} 的摘要信息"
     entry.get = lambda key, default="": entry.summary if key == "summary" else default
-    pub_time = datetime.now() - timedelta(hours=hours_ago)
+    pub_time = datetime.now(timezone.utc) - timedelta(hours=hours_ago)
     entry.published_parsed = pub_time.timetuple()
     entry.published = pub_time.isoformat()
     entry.author_detail = {"name": author}
@@ -499,6 +505,139 @@ def test_daily_brief_checks_original_publication_times(silent_logger, caplog):
     assert "发布日期在未来 1" in caplog.text
     assert "发布日期无法核实 2" in caplog.text
     assert "发布日期无法核实域名分布（前10）：example.com:2" in caplog.text
+
+
+def test_extracts_199it_date_inside_article_header_aside():
+    positive = (
+        '<article><header><aside class="entry-meta">'
+        '<time class="entry-date" datetime="2026-11-29T19:02:29+08:00" itemprop="datePublished">'
+        '2026年11月29日</time></aside></header></article>'
+    )
+    negative = (
+        '<aside><header>'
+        '<time class="entry-date" datetime="2026-11-29T19:02:29+08:00" itemprop="datePublished">'
+        '2026年11月29日</time></header></aside>'
+    )
+    assert extract_publication_date(
+        positive, "http://www.199it.com/archives/1866499.html"
+    ) == datetime.fromisoformat("2026-11-29T19:02:29+08:00")
+    assert extract_publication_date(
+        negative, "http://www.199it.com/archives/1866499.html"
+    ) is None
+
+
+def test_parse_rss_publication_date_formats():
+    assert parse_rss_date("2026-11-29 16:13:37  +0800") == datetime.fromisoformat(
+        "2026-11-29T16:13:37+08:00"
+    )
+    assert parse_rss_date("Sun, 29 Nov 2026 12:00:00 +0800") == datetime.fromisoformat(
+        "2026-11-29T12:00:00+08:00"
+    )
+    assert parse_rss_date("Sun, 29 Nov 2026 11:02:29 +0000") == datetime.fromisoformat(
+        "2026-11-29T11:02:29+00:00"
+    )
+    assert parse_rss_date("Fri, 27 Nov 2026 08:51:42 GMT") == datetime.fromisoformat(
+        "2026-11-27T08:51:42+00:00"
+    )
+    assert parse_rss_date("Sun, 29 Nov 2026 04:00:00 -0000") == datetime(
+        2026, 11, 29, 4, 0, 0, tzinfo=timezone.utc
+    )
+
+    entry = SimpleNamespace(
+        published="",
+        published_parsed=time.strptime("2026-11-29 11:02:29", "%Y-%m-%d %H:%M:%S"),
+    )
+    assert extract_rss_publication_date(entry) == datetime(2026, 11, 29, 11, 2, 29, tzinfo=timezone.utc)
+
+
+def test_tiered_rss_freshness_policy(silent_logger, caplog):
+    as_of = datetime.fromisoformat("2026-11-30T00:30:00+08:00")
+
+    old_rss_url = "https://example.com/old-rss"
+    weixin_url = "https://mp.weixin.qq.com/s?__biz=abc&mid=1"
+    kr_url = "https://36kr.com/p/4090559552748169?f=rss"
+    meihua_url = "https://www.meihua.info/article/7110900232225792"
+    overridden_url = "https://news.sina.cn/sx/2024-01-22/detail-inaekwyw4984114.d.html"
+    sogou_url = "http://weixin.sogou.com/weixin?type=2&query=test"
+    search_unverified_url = "https://example.com/search-403"
+
+    def _rss_entry(title: str, link: str, published: str):
+        e = SimpleNamespace(
+            title=title,
+            link=link,
+            summary=f"{title} 摘要",
+            published=published,
+            author_detail={"name": "Feed"},
+        )
+        return e
+
+    rss_entries = [
+        _rss_entry("Old RSS entry", old_rss_url, "Sat, 28 Nov 2026 23:00:00 +0800"),
+        _rss_entry("WeChat captcha", weixin_url, "Sun, 29 Nov 2026 12:00:00 +0800"),
+        _rss_entry("36kr WAF", kr_url, "2026-11-29 16:13:37  +0800"),
+        _rss_entry("Meihua relative time", meihua_url, "Sun, 29 Nov 2026 08:51:42 GMT"),
+        _rss_entry("Old article disguised as fresh RSS", overridden_url, "Sun, 29 Nov 2026 20:00:00 +0800"),
+        _rss_entry("Sogou landing link", sogou_url, "Sun, 29 Nov 2026 20:00:00 +0800"),
+    ]
+    baidu_results = [
+        {"title": "Unverified search item", "link": search_unverified_url, "source": "baidu"},
+    ]
+    pages = {
+        weixin_url: '<title></title><div>wappoc_appmsgcaptcha</div>',
+        kr_url: '<html><body><script>/* waf */</script></body></html>',
+        meihua_url: (
+            '<article class="article-detail"><header><div class="subinfo">'
+            '<span class="info"><span class="info-item"><span>2天前</span></span></span>'
+            '</div></header></article>'
+        ),
+        overridden_url: '<meta property="article:published_time" content="2024-01-22 16:51:00">',
+    }
+
+    def article_response(url, **_kwargs):
+        if url == search_unverified_url:
+            return SimpleNamespace(status_code=403, url=url, content=b"", text="")
+        html = pages[url]
+        return SimpleNamespace(status_code=200, url=url, content=html.encode("utf-8"), text=html)
+
+    config = _editorial_config()
+    config["sources"]["search"] = {
+        "enabled": True, "provider": "baidu", "queries": [{"keywords": "营销"}],
+    }
+
+    with (
+        patch("insightbot.editorial_pipeline.datetime", wraps=datetime) as clock,
+        patch("insightbot.editorial_pipeline._parse_feed_url", return_value=_make_feed(rss_entries)),
+        patch("insightbot.editorial_pipeline._search_baidu", return_value=baidu_results),
+        patch("insightbot.safe_http.safe_get", side_effect=article_response) as get_article,
+    ):
+        clock.now.side_effect = lambda tz=None: (
+            as_of.astimezone(tz) if tz else as_of.replace(tzinfo=None)
+        )
+        candidates = build_global_candidates(config=config, logger=silent_logger)
+
+    assert [c["link"] for c in candidates] == [weixin_url, kr_url, meihua_url]
+    assert all("rss_published_at" not in c for c in candidates)
+    assert datetime.fromisoformat(candidates[0]["published_at"]) == datetime.fromisoformat(
+        "2026-11-29T12:00:00+08:00"
+    )
+    assert datetime.fromisoformat(candidates[1]["published_at"]) == datetime.fromisoformat(
+        "2026-11-29T16:13:37+08:00"
+    )
+    assert datetime.fromisoformat(candidates[2]["published_at"]) == datetime.fromisoformat(
+        "2026-11-29T08:51:42+00:00"
+    )
+
+    fetched_urls = {call.args[0] for call in get_article.call_args_list}
+    assert old_rss_url not in fetched_urls
+    assert sogou_url not in fetched_urls
+    assert fetched_urls == {weixin_url, kr_url, meihua_url, overridden_url, search_unverified_url}
+
+    assert "已跳过非原文搜索落地页链接 2 条" in caplog.text
+    assert "通过 3（原文核实 0，回退RSS 3）" in caplog.text
+    assert "超出24小时 2（RSS预剪枝 1，原文推翻RSS 1）" in caplog.text
+    assert "发布日期无法核实 1" in caplog.text
+    assert "回退RSS日期域名分布（前10）：" in caplog.text
+    assert "发布日期无法核实域名分布（前10）：example.com:1" in caplog.text
 
 
 # ---------- Stage 2: screen_global_candidates ----------

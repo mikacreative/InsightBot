@@ -23,11 +23,16 @@ from bs4 import BeautifulSoup
 
 from .ai import chat_completion
 from .ai_json import extract_json_object
-from .article_freshness import fetch_publication_date
+from .article_freshness import (
+    _parse_publication_date,
+    extract_rss_publication_date,
+    fetch_publication_date,
+)
 from .smart_brief_runner import (
     _clean_text,
     _deduplicate_candidates,
     _extract_entry_summary,
+    _is_search_landing_page,
     _normalize_result_url,
     _parse_feed_url,
     _render_markdown,
@@ -714,26 +719,61 @@ def _filter_recent_candidates(candidates: list[dict], *, as_of: datetime, logger
         return []
 
     cutoff = as_of - PUBLICATION_WINDOW
-    recent = []
-    old = future = unverified = 0
+    recent: list[dict] = []
+    html_verified = rss_fallback = old = rss_pruned_old = rss_overridden_old = future = unverified = 0
+    fallback_hosts: Counter[str] = Counter()
     unverified_hosts: Counter[str] = Counter()
-    with ThreadPoolExecutor(max_workers=PUBLICATION_CHECK_WORKERS) as pool:
-        dates = pool.map(fetch_publication_date, (candidate["link"] for candidate in candidates))
-        for candidate, published in zip(candidates, dates):
-            if published is None:
-                unverified += 1
-                unverified_hosts[(urlsplit(candidate["link"]).hostname or "unknown").lower()] += 1
-            elif published < cutoff:
-                old += 1
-            elif published > as_of:
-                future += 1
-            else:
-                recent.append({**candidate, "published_at": published.isoformat()})
+    to_verify: list[tuple[dict, bool, datetime | None]] = []
+
+    for candidate in candidates:
+        is_rss = candidate.get("source_type") != "search"
+        rss_dt = _parse_publication_date(candidate.get("rss_published_at")) if is_rss else None
+        if rss_dt is not None and rss_dt < cutoff:
+            old += 1
+            rss_pruned_old += 1
+            continue
+        to_verify.append((candidate, is_rss, rss_dt))
+
+    if to_verify:
+        with ThreadPoolExecutor(max_workers=PUBLICATION_CHECK_WORKERS) as pool:
+            dates = pool.map(
+                fetch_publication_date, (candidate["link"] for candidate, _, _ in to_verify)
+            )
+            for (candidate, is_rss, rss_dt), html_published in zip(to_verify, dates):
+                cleaned = {k: v for k, v in candidate.items() if k != "rss_published_at"}
+                if html_published is not None:
+                    if html_published < cutoff:
+                        old += 1
+                        if is_rss and rss_dt is not None and cutoff <= rss_dt <= as_of:
+                            rss_overridden_old += 1
+                    elif html_published > as_of:
+                        future += 1
+                    else:
+                        html_verified += 1
+                        recent.append({**cleaned, "published_at": html_published.isoformat()})
+                elif (
+                    is_rss
+                    and rss_dt is not None
+                    and cutoff <= rss_dt <= as_of
+                    and not _is_search_landing_page(candidate.get("link", ""))
+                ):
+                    rss_fallback += 1
+                    fallback_hosts[(urlsplit(candidate["link"]).hostname or "unknown").lower()] += 1
+                    recent.append({**cleaned, "published_at": rss_dt.isoformat()})
+                else:
+                    unverified += 1
+                    unverified_hosts[(urlsplit(candidate["link"]).hostname or "unknown").lower()] += 1
 
     logger.info(
-        f"🕒 原文时效校验：通过 {len(recent)}，超出24小时 {old}，"
+        f"🕒 原文时效校验：通过 {len(recent)}（原文核实 {html_verified}，回退RSS {rss_fallback}），"
+        f"超出24小时 {old}（RSS预剪枝 {rss_pruned_old}，原文推翻RSS {rss_overridden_old}），"
         f"发布日期在未来 {future}，发布日期无法核实 {unverified}"
     )
+    if fallback_hosts:
+        top_fb = ", ".join(
+            f"{host}:{count}" for host, count in fallback_hosts.most_common(10)
+        )
+        logger.info(f"ℹ️ 回退RSS日期域名分布（前10）：{top_fb}")
     if unverified_hosts:
         top_hosts = ", ".join(
             f"{host}:{count}" for host, count in unverified_hosts.most_common(10)
@@ -750,6 +790,7 @@ def build_global_candidates(*, config: dict, logger) -> list[dict]:
     as_of = datetime.now(timezone.utc)
     all_candidates: list[dict] = []
     rss_sources = _get_rss_sources(config)
+    skipped_landing_pages = 0
 
     for source in rss_sources:
         raw_url = str(source.get("url", "")).strip()
@@ -770,23 +811,34 @@ def build_global_candidates(*, config: dict, logger) -> list[dict]:
         try:
             feed = _parse_feed_url(url)
             for entry in feed.entries:
+                entry_link = str(getattr(entry, "link", "") or "").strip()
+                if _is_search_landing_page(entry_link):
+                    skipped_landing_pages += 1
+                    continue
+
                 summary = _extract_entry_summary(entry)
-                candidate_id = str(uuid.uuid5(uuid.NAMESPACE_URL, entry.link or entry.title))
+                candidate_id = str(uuid.uuid5(uuid.NAMESPACE_URL, entry_link or entry.title))
+                rss_published = extract_rss_publication_date(entry)
 
                 all_candidates.append({
                     "id": candidate_id,
                     "title": f"[RSS] {entry.title}",
-                    "link": entry.link,
+                    "link": entry_link,
                     "summary": summary,
-                    "source_url": entry.link,
+                    "rss_published_at": rss_published.isoformat() if rss_published else "",
+                    "source_url": entry_link,
                     "source_name": getattr(entry, "author_detail", {}).get("name", url),
                     "source_category_hint": section_hints[0] if section_hints else "",
                     "source_section_hints": section_hints,
+                    "source_type": "rss",
                     "image_url": _extract_entry_image(entry),
                 })
             logger.info(f"✅ 全局抓取 [{source.get('id', url)}] [{url}] — {len(feed.entries)} 条")
         except Exception as e:
             logger.warning(f"⚠️ 全局抓取失败 [{url}]: {e}")
+
+    if skipped_landing_pages:
+        logger.info(f"⏭️ 已跳过非原文搜索落地页链接 {skipped_landing_pages} 条")
 
     search_candidates = search_global_candidates(config=config, logger=logger)
     all_candidates.extend(search_candidates)
