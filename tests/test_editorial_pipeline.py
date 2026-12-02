@@ -225,6 +225,19 @@ class TestSearchCandidateNormalization:
         assert result is not None
         assert result["link"] == "https://example.com/a%28b%29?q=hello+world"
 
+    def test_strips_utm_tracking_params_while_preserving_functional_query(self):
+        result = _normalize_search_result(
+            {
+                "title": "Digiday 行业报道",
+                "link": "https://digiday.com/media/post/?id=42&utm_campaign=digidaydis&utm_medium=rss&utm_source=general-rss",
+                "snippet": "摘要",
+                "source": "baidu",
+            },
+            section_hints=["🤖 数智前沿"],
+        )
+        assert result is not None
+        assert result["link"] == "https://digiday.com/media/post/?id=42"
+
 
 @pytest.mark.parametrize("second_blocked", [True, False])
 def test_baidu_distinguishes_security_page_from_empty_search(
@@ -1289,6 +1302,33 @@ class TestSelectForCategory:
         )
         assert filtered["dedupe_dropped"] == 1
         assert [item["title"] for item in filtered["selected_items"]] == ["完全不同标题"]
+
+    def test_stage4_prompt_includes_summary_buffer_and_editorial_constraints(self, silent_logger):
+        candidates = [
+            {
+                "title": "测试标题",
+                "link": "https://example.com/1",
+                "summary": "原始摘要内容",
+                "priority_score": 0.8,
+            }
+        ]
+        config = _editorial_config()
+        config["ai"]["editorial_pipeline"]["selection"]["summary_max_len"] = 50
+        raw = "C001 | KEEP | 测试主体发布新规则 | 新规则落地，品牌投放需补齐授权披露。 | ok"
+        with patch("insightbot.editorial_pipeline.chat_completion", return_value=raw) as mock_llm:
+            result = select_for_category(
+                config=config,
+                category_name="💡 营销行业",
+                candidates=candidates,
+                logger=silent_logger,
+            )
+
+        assert result["status"] == "success"
+        prompt = mock_llm.call_args.kwargs["system_prompt"]
+        assert "40 字以内（不得超过 50 字）" in prompt
+        assert "禁止反问句" in prompt
+        assert "同一事件若有多篇报道，只保留信息量最高的一条" in prompt
+        assert "启示：" in prompt
 
     def test_returns_empty_when_no_candidates(self, silent_logger):
         config = _editorial_config()

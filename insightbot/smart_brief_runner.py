@@ -81,7 +81,12 @@ def _normalize_result_url(raw_url: str) -> str:
 
     parsed = urlsplit(url)
     safe_path = quote(parsed.path or "/", safe="/:@%+-._~")
-    safe_query = urlencode(parse_qs(parsed.query, keep_blank_values=True), doseq=True)
+    filtered_query = [
+        (key, values)
+        for key, values in parse_qs(parsed.query, keep_blank_values=True).items()
+        if not key.lower().startswith("utm_")
+    ]
+    safe_query = urlencode(filtered_query, doseq=True)
     safe_fragment = quote(parsed.fragment, safe="")
     normalized = urlunsplit((parsed.scheme, parsed.netloc, safe_path, safe_query, safe_fragment))
     return normalized.strip()
