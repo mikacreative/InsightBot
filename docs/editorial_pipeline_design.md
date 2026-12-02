@@ -3,7 +3,7 @@
 > Branch: `dev` / `main`
 > Status: AI-first production contract
 > Date: 2026-04-08  
-> Updated: 2026-06-05
+> Updated: 2026-12-02
 
 ## 1. Goal
 
@@ -32,21 +32,24 @@
 
 当前生产流水线：
 
-1. 全量抓取所有订阅源候选
+1. 全量抓取所有订阅源与搜索候选，并在 Stage 1 执行链接规范化（剥离 `utm_*`）、搜索着陆页过滤与文章发布日期分级核验
 2. AI 全局初筛
 3. AI 板块分配，来源 hint 只作 fallback
-4. AI 板块终筛，并生成最终标题与摘要
-5. 代码校验协议、映射原始链接、生成 Markdown 并交给发送层推送
+4. AI 板块终筛（受 `sections.<name>.max_items` 上限约束），并生成最终标题与摘要（含超长摘要 AI 修复）
+5. 若配置了 `pipeline_config.max_total_items`，由 AI 执行全局总量精选（`_curate_global_total_items`）
+6. 代码校验协议、映射原始链接、生成 Markdown 并交给发送层推送
 
 数据流：
 
 ```text
-all feeds
+all feeds + search
+-> Stage 1 normalization & freshness verification (article_freshness.py)
 -> global_candidates
 -> global_screened_candidates
 -> category_assignment
 -> category_candidate_map
--> per-category AI final edit
+-> per-category AI final edit (sections.<name>.max_items)
+-> optional AI global total curation (pipeline_config.max_total_items)
 -> code validation/rendering
 -> final markdown output
 ```
@@ -68,12 +71,12 @@ all feeds
 - `source_name`
 - `source_category_hint`
 
-这一层只做工程清洗：
+这一层只做工程清洗与发布日期硬门禁（`insightbot/article_freshness.py`、`insightbot/smart_brief_runner.py`）：
 
-- 近 24h 时间窗
-- 按链接去重
-- 基础文本清洗
-- 可选的标题相似度去重
+- URL 规范化（剥离 `utm_*`）与按链接去重
+- 跳过搜索着陆页（`_is_search_landing_page`：`weixin.sogou.com/weixin`、`baidu.com/s`）
+- 近 24h 发布时间窗：搜索候选在 HTML 发布日期上 fail-closed；RSS 条目先按带时区的 RSS 时间预剪 >24h，再对 <=24h 或缺失 RSS 时间的条目抓 HTML 复核（HTML 覆盖陈旧 RSS，仅当 HTML 未提取到日期时回退有效 24h RSS 日期），并内置特定媒体日期解析兜底（`chinanews.com.cn`、`gov.cn`、`meihua.info`、`woshipm.com`、`jiemian.com`、`199it.com`）
+- 基础文本清洗与可选标题相似度去重
 
 这一层不做板块判断，也不做标题或摘要截断式改写。
 
@@ -144,7 +147,11 @@ C002 | DROP | - | - | reason
 - 用原始候选 ID 映射原始链接
 - 生成 Markdown
 
-`max_selected_items` 只是上限。若候选未通过最终 gate，板块可以少于上限甚至为空。
+`sections.<name>.max_items`（生产 `Daily_brief` 为 `4/4/3`，兼容 `max_selected_items`）只是单板块上限。若候选未通过最终 gate，板块可以少于上限甚至为空。若最终摘要过长或格式不合要求，会先走 AI 修复，修复失败则丢弃而不做机械截断。
+
+### 4.5 Global Total Curation
+
+当任务设置了 `pipeline_config.max_total_items`（例如生产 `Daily_brief` 为 `8`）且各板块终筛合计超过该上限时，由 `_curate_global_total_items()` 再让 AI 从总编视角执行跨板块优选，兼顾时效、信息增量与栏目平衡，不以代码顺序硬截断。
 
 ## 5. Design Decisions
 
@@ -383,18 +390,18 @@ AI 判断时仍需遵守板块边界：
 
 #### Existing Files To Update
 
-- [insightbot/smart_brief_runner.py](D:/Documents/GitHub/InsightBot/insightbot/smart_brief_runner.py)
+- [insightbot/smart_brief_runner.py](../insightbot/smart_brief_runner.py)
   - 保留现有候选抓取、文本清洗、AI 选择基础设施
   - 增加新流水线入口，但不要删除旧入口
 
-- [scripts/app.py](D:/Documents/GitHub/InsightBot/scripts/app.py)
+- [scripts/app.py](../scripts/app.py)
   - 新增双入口调试面板
   - 新增编辑流水线开关和调试展示
 
-- [config.content.json](D:/Documents/GitHub/InsightBot/config.content.json)
-  - 增加 editorial pipeline 相关配置
+- [config/examples/config.content.example.json](../config/examples/config.content.example.json)
+  - 记录 editorial pipeline 相关配置模板
 
-- [tests/test_smart_brief_runner.py](D:/Documents/GitHub/InsightBot/tests/test_smart_brief_runner.py)
+- [tests/test_smart_brief_runner.py](../tests/test_smart_brief_runner.py)
   - 增加新流水线单测
 
 #### New Files To Add

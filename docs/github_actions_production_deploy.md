@@ -1,6 +1,6 @@
 # GitHub Actions Production Deploy
 
-> Updated: 2026-06-06
+> Updated: 2026-12-02
 
 ## Goal
 
@@ -36,18 +36,13 @@ Optional:
 - `TENCENT_SSH_PORT`: defaults to `22`
 - `DEPLOY_PATH`: defaults to `/home/ubuntu/marketing_bot`
 
-## Recommended GitHub Environment
+## GitHub Environment (`Production`)
 
-Configure:
+Configured in repository settings (`Environment: Production`):
 
-`Settings -> Environments -> New environment -> production`
-
-Recommended protection:
-
-- Add required reviewer approval before deployment.
-- Keep the workflow `environment: production` so deployment can be manually approved after tests pass.
-
-Without environment protection, every push to `main` will deploy automatically after tests pass.
+- Enforces required reviewer approval (`mikacreative`) before production deployment executes.
+- Keeps the workflow `environment: Production` gate so deployments are manually approved after tests pass.
+- Without environment protection, every push to `main` would deploy automatically after tests pass.
 
 ## Deployment Behavior
 
@@ -78,7 +73,7 @@ The `deploy` job SSHes into Tencent Cloud and runs the production-safe deploy fl
    - `.env.local`
 7. Run compile check on production.
 8. Restart services.
-9. Check service status and Streamlit HTTP response.
+9. Check service status and verify `http://127.0.0.1:8501/insightbot/_stcore/health` returns HTTP `200` via `scripts/check_streamlit_health.sh`.
 
 Manual workflow runs can set `run_dry_run=true` to execute:
 

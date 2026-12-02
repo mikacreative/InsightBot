@@ -30,22 +30,28 @@
         "💡 营销行业": {
           "prompt": "只保留对中国市场营销、公关传播、品牌建设具有参考价值的案例、行业变化和趋势解读。",
           "keywords": ["营销", "品牌", "广告", "公关"],
-          "source_hints": ["marketing"]
+          "source_hints": ["marketing"],
+          "max_items": 4
         },
         "🤖 数智前沿": {
           "prompt": "只保留与营销、公关、内容生产、社交平台机制相关的 AI 和数字化应用。",
           "keywords": ["AI", "平台", "内容", "工具"],
-          "source_hints": ["digital"]
+          "source_hints": ["digital"],
+          "max_items": 4
         },
         "📢 政策导向": {
           "prompt": "只保留对企业经营、广告营销、数据安全、品牌声誉管理有直接影响的中国大陆政策与监管信息。",
           "keywords": ["政策", "监管", "合规", "数据安全"],
-          "source_hints": ["policy"]
+          "source_hints": ["policy"],
+          "max_items": 3
         }
       },
       "pipeline_config": {
-        "max_items_per_section": 5,
-        "allow_empty_sections": true
+        "global_shortlist_multiplier": 3,
+        "assignment_batch_size": 20,
+        "allow_multi_assign": false,
+        "inject_publication_scope_into_global": true,
+        "max_total_items": 8
       },
       "channels": ["wecom_main"],
       "screen": {
