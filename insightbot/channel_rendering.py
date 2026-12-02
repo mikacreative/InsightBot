@@ -13,7 +13,9 @@ from datetime import datetime
 from typing import Any
 
 CONTINUATION_HINT_TEMPLATE = "({index}/{total})"
-WECOM_SOFT_LIMIT_BYTES = 3800
+# WeCom App cgi-bin/message/send caps markdown.content at 2048 UTF-8 bytes
+# (unlike group webhooks at 4096 bytes); keep margin for continuation hints.
+WECOM_SOFT_LIMIT_BYTES = 1950
 FEISHU_BOT_SOFT_LIMIT = 6000
 FEISHU_APP_SOFT_LIMIT = 12000
 

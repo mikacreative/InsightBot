@@ -56,17 +56,18 @@ DEFAULT_GLOBAL_SELECTION_SETTINGS = {
     "min_priority_score": 0.5,
 }
 
-DEFAULT_GLOBAL_SYSTEM_PROMPT = """你是一个资深营销情报官，站在"总编辑"视角对全局候选做初筛。
+DEFAULT_GLOBAL_SYSTEM_PROMPT = """你是一个资深营销情报官，服务于营销传播公司与品牌策略团队，站在“总编辑”视角对全局候选做初筛。
 
 【你的职责】
 从候选列表中筛选出两类内容：
-1. 今天最值得进入简报的内容（高价值、时效性强）
+1. 今天最值得进入简报的内容（对品牌营销、公关传播、广告投放、内容生态或合规风控有明确业务参考价值）
 2. 暂时不确定但板块层可以继续判断的内容（有一定价值但需板块进一步确认）
 
 【排除标准】
-- 低价值通稿、自媒体八卦、人事变动、娱乐新闻
-- 与营销/品牌传播完全无关的纯技术论文
-- 标题含有"震惊""重磅""突发"等虚假修饰词的内容
+- 低价值软文通稿、自媒体八卦、普通人事变动、娱乐新闻
+- 与营销/品牌/公关/广告/消费合规完全无关的纯技术论文、硬件参数、投融资快讯或宏观泛论
+- 无具体品牌、平台、政策或数据支撑的泛泛观点评论
+- 注意：不要仅因原标题带“重磅”“突发”等修饰词就排除真新闻；有价值的新闻允许入选，修饰词会在终稿阶段去除
 """
 
 
@@ -298,6 +299,24 @@ def _parse_summary_lines(
     return summaries
 
 
+def _parse_global_curation_lines(raw: str, valid_refs: set[str]) -> dict[str, dict]:
+    """Parse line output: C001 | KEEP|DROP | reason."""
+    decisions: dict[str, dict] = {}
+    for line in str(raw or "").splitlines():
+        parts = [part.strip() for part in re.split(r"\s*[|]\s*", line.strip(), maxsplit=2)]
+        if len(parts) < 2:
+            continue
+        ref = parts[0].lstrip("-* ").strip()
+        if ref not in valid_refs or ref in decisions:
+            continue
+        decision = parts[1].upper()
+        if decision not in {"KEEP", "DROP"}:
+            continue
+        reason = parts[2] if len(parts) > 2 else ""
+        decisions[ref] = {"status": decision, "reason": reason}
+    return decisions
+
+
 def _parse_final_edit_lines(
     raw: str,
     valid_refs: set[str],
@@ -458,6 +477,23 @@ def _get_final_selection_settings(config: dict) -> dict[str, int]:
 
 def _get_sections_config(config: dict) -> dict:
     return (config.get("sections", {}) or {}) if config.get("sections") else (config.get("feeds", {}) or {})
+
+
+def _get_section_max_items(config: dict, category_name: str, default_max: int) -> int:
+    section_cfg = _get_sections_config(config).get(category_name, {}) or {}
+    if isinstance(section_cfg, dict):
+        raw = section_cfg.get("max_items")
+        if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+            return raw
+    return default_max
+
+
+def _get_max_total_items(config: dict) -> int | None:
+    editorial_config = (config.get("ai", {}) or {}).get("editorial_pipeline", {}) or {}
+    raw = editorial_config.get("max_total_items")
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+        return raw
+    return None
 
 
 def _get_search_config(config: dict) -> dict:
@@ -1291,6 +1327,7 @@ def _assign_batch_once(
 【分配规则】
 - 一条内容只分配给一个板块（单归属）
 - 根据板块的筛选标准，选择最匹配的板块
+- 若内容涉及监管机构发布或推动的广告、媒介、平台、消费品或数据合规新规/禁令/处罚，即使由科技或商业媒体转述，也优先归入政策导向板块
 - 如果内容与所有板块都不匹配，返回空分配
 
 【输出格式】
@@ -1395,7 +1432,7 @@ def select_for_category(
 ):
     """板块最终输出：AI 终筛并生成标题/摘要，代码只校验和渲染。"""
     settings = _get_final_selection_settings(config)
-    max_items = settings["max_selected_items"]
+    max_items = _get_section_max_items(config, category_name, settings["max_selected_items"])
     title_max_len = settings["title_max_len"]
     summary_max_len = settings["summary_max_len"]
 
@@ -1462,6 +1499,7 @@ def _final_edit_category_items(
     input_text = _make_candidate_ref_input(candidates)
     sections = _get_sections_config(config)
     category_prompt = sections.get(category_name, {}).get("prompt", "")
+    summary_target_len = max(20, summary_max_len - 10)
     system_prompt = f"""你是资深营销情报编辑。请对当前板块候选做最终终筛，并生成最终标题和摘要。
 
 【当前板块】
@@ -1471,12 +1509,12 @@ def _final_edit_category_items(
 {category_prompt}
 
 【任务】
-- 从候选中保留最多 {max_items} 条。
-- 可以少于 {max_items} 条，也可以全部 DROP。
+- 从候选中保留最多 {max_items} 条；可以少于 {max_items} 条，也可以全部 DROP。
+- 同一事件若有多篇报道，只保留信息量最高的一条，不要重复入选。
 - 对 KEEP 项生成最终标题和最终摘要。
-- 标题必须是完整标题，{title_max_len} 字以内，禁止用省略号结尾。
-- 摘要必须是简体中文，{summary_max_len} 字以内，写清“发生了什么 + 对营销人的具体启示/影响”。
-- 摘要不要机械重复标题，禁止使用“需关注其对...影响”这类通用句式。
+- 标题：{title_max_len} 字以内完整陈述句，写清“主体/法规名 + 核心动作”，去除“震惊/重磅/突发”等修饰词，禁止反问句、抒情口号（如“如何…？”“这份新规守护…”）或省略号结尾。
+- 摘要：简体中文，严格控制在 {summary_target_len} 字以内（不得超过 {summary_max_len} 字），用简短两句写清“具体事件动作 + 对品牌/投放/公关的实际变化”。
+- 摘要不要机械重复标题，禁止使用“启示：”“启示是”“营销人应”“品牌需重估”“需关注其对...影响”等泛泛套话。
 
 【输出格式】
 每行固定为：
@@ -1621,7 +1659,7 @@ C001 | {summary_max_len}字以内摘要
 【关键限制】
 - 保留输入的候选 ID；输出中的 ID 必须来自输入
 - 不要输出标题、链接、JSON、Markdown
-- 不要截断句子，不要用“需关注其对”等套话
+- 不要截断句子，不要用“启示：”“营销人应”“需关注其对”等套话
 - 如果全部无法改写，输出 NONE"""
 
     pending = dict(items)
@@ -1685,6 +1723,100 @@ def _remove_cross_category_duplicates(result: dict, seen_titles: list[str], cate
     return filtered_result
 
 
+def _curate_global_total_items(
+    *,
+    config: dict,
+    category_results: dict[str, dict],
+    max_total_items: int | None,
+    logger,
+) -> dict[str, dict]:
+    """Ask AI total editor to curate across sections when final KEEP total exceeds max_total_items."""
+    if max_total_items is None:
+        return category_results
+
+    flat_entries: list[tuple[str, int, dict]] = [
+        (cat, item_idx, item)
+        for cat, res in category_results.items()
+        if isinstance(res, dict) and res.get("status") == "success"
+        for item_idx, item in enumerate(res.get("selected_items") or [])
+    ]
+    if len(flat_entries) <= max_total_items:
+        return category_results
+
+    ref_entries = {_candidate_ref(idx): entry for idx, entry in enumerate(flat_entries)}
+    input_text = "\n".join(
+        f"{ref} | 【{cat}】 | {item.get('title', '')} | {item.get('summary', '')}"
+        for ref, (cat, _, item) in ref_entries.items()
+    )
+    system_prompt = f"""你是资深营销情报总编辑。各板块终选目前共 {len(flat_entries)} 条，超过整期简报上限，请做最后一轮跨板块精选收口。
+
+【任务】
+- 从输入条目中保留 1 到 {max_total_items} 条（不得超过 {max_total_items} 条）。
+- 尽量确保每个仍有候选的板块至少保留 1 条高价值内容，不要整栏被挤空（除非该栏条目确实明显逊色或与其他板块重复）。
+- 优先淘汰跨板块同事件重复报道，以及业务/传播参考价值相对较弱的条目。
+
+【输出格式】
+每行固定为：
+C001 | KEEP | 简短保留理由
+C002 | DROP | 简短淘汰理由
+
+【关键限制】
+- 只能使用输入候选 ID，每条最多输出一行。
+- 不要修改标题或摘要，不要输出链接、Markdown 或 JSON。"""
+
+    kept_refs: list[str] = []
+    valid_refs = set(ref_entries)
+    for attempt in range(MAX_RETRIES):
+        try:
+            raw = chat_completion(
+                api_url=config["ai"]["api_url"],
+                api_key=config["ai"]["api_key"],
+                model=config["ai"]["model"],
+                system_prompt=system_prompt,
+                user_text=input_text,
+                temperature=0.1,
+                timeout_s=90,
+                json_mode=False,
+            )
+            parsed = _parse_global_curation_lines(raw, valid_refs)
+            candidate_kept = [
+                ref for ref in ref_entries
+                if parsed.get(ref, {}).get("status") == "KEEP"
+            ]
+            if 1 <= len(candidate_kept) <= max_total_items:
+                kept_refs = candidate_kept
+                break
+        except Exception as exc:
+            logger.warning(f"⚠️ AI 全局总条数收口调用失败（attempt {attempt + 1}/{MAX_RETRIES}）: {exc}")
+        if attempt < MAX_RETRIES - 1:
+            time.sleep(RETRY_DELAY_S)
+
+    if not kept_refs:
+        logger.warning(f"⚠️ AI 全局总条数收口失败，保留原板块终选 {len(flat_entries)} 条")
+        return category_results
+
+    kept_keys = {(ref_entries[ref][0], ref_entries[ref][1]) for ref in kept_refs}
+    rebuilt: dict[str, dict] = {}
+    for cat, res in category_results.items():
+        if not isinstance(res, dict) or res.get("status") != "success" or not res.get("selected_items"):
+            rebuilt[cat] = res
+            continue
+        orig_items = res["selected_items"]
+        kept = [item for idx, item in enumerate(orig_items) if (cat, idx) in kept_keys]
+        if len(kept) == len(orig_items):
+            rebuilt[cat] = res
+            continue
+        updated = dict(res)
+        updated["selected_items"] = kept
+        updated["preview_markdown"] = _render_markdown(cat, kept) if kept else ""
+        updated["status"] = "success" if kept else "empty"
+        updated["global_cap_dropped"] = len(orig_items) - len(kept)
+        rebuilt[cat] = updated
+
+    logger.info(f"📏 AI 全局总条数收口：{len(flat_entries)} -> {len(kept_refs)} 条（上限 {max_total_items}）")
+    return rebuilt
+
+
 # ---------- Orchestration ----------
 
 
@@ -1743,8 +1875,7 @@ def run_editorial_pipeline(*, config: dict, logger) -> dict:
 
     # Stage 4: 板块最终精选
     logger.info("✂️  Stage 4: 板块最终精选")
-    category_results = {}
-    final_blocks = []
+    category_results: dict[str, dict] = {}
 
     for category in _get_sections_config(config).keys():
         cat_candidates = assignment_result["category_candidate_map"].get(category, [])
@@ -1761,6 +1892,15 @@ def run_editorial_pipeline(*, config: dict, logger) -> dict:
         )
         category_results[category] = result
 
+    category_results = _curate_global_total_items(
+        config=config,
+        category_results=category_results,
+        max_total_items=_get_max_total_items(config),
+        logger=logger,
+    )
+
+    final_blocks = []
+    for category, result in category_results.items():
         if result.get("status") == "success" and result.get("preview_markdown"):
             final_blocks.append(result["preview_markdown"])
             logger.info(f"  ✅ 【{category}】最终输出 {len(result.get('selected_items', []))} 条")

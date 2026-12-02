@@ -57,3 +57,25 @@ class TestDeliveryPlan:
 
         assert len(plan.messages) == 1
         assert plan.messages[0].content == "今日为空"
+
+    def test_wecom_splits_2400_byte_brief_below_2048_app_limit(self):
+        channel = WeChatChannel("wecom_test", "WeCom Test", cid="cid", secret="secret", agent_id="1000001")
+        item = (
+            "### [品牌测试营销事件标题示例内容](https://example.com/news/item-2026-12-02)\n"
+            "> 💡 *品牌发布新规并调整渠道合作政策，代理商需同步更新合规审核与投放素材标准。*"
+        )
+        content = "\n\n".join(
+            ["## 💡 营销行业", *[item] * 6, "## 🤖 数智前沿", *[item] * 5, "## 📢 政策导向", *[item] * 3]
+        )
+        assert len(content.encode("utf-8")) > 2048
+
+        plan = build_delivery_plan(
+            channel=channel,
+            content=content,
+            config={"settings": {"report_title": "📅 营销早报 | {date}"}},
+        )
+
+        assert len(plan.messages) >= 2
+        assert all(len(msg.content.encode("utf-8")) <= 2048 for msg in plan.messages)
+        joined = "\n\n".join(msg.content for msg in plan.messages)
+        assert joined.count("https://example.com/news/item-2026-12-02") == 14

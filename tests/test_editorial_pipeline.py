@@ -225,6 +225,19 @@ class TestSearchCandidateNormalization:
         assert result is not None
         assert result["link"] == "https://example.com/a%28b%29?q=hello+world"
 
+    def test_strips_utm_tracking_params_while_preserving_functional_query(self):
+        result = _normalize_search_result(
+            {
+                "title": "Digiday 行业报道",
+                "link": "https://digiday.com/media/post/?id=42&utm_campaign=digidaydis&utm_medium=rss&utm_source=general-rss",
+                "snippet": "摘要",
+                "source": "baidu",
+            },
+            section_hints=["🤖 数智前沿"],
+        )
+        assert result is not None
+        assert result["link"] == "https://digiday.com/media/post/?id=42"
+
 
 @pytest.mark.parametrize("second_blocked", [True, False])
 def test_baidu_distinguishes_security_page_from_empty_search(
@@ -1290,6 +1303,61 @@ class TestSelectForCategory:
         assert filtered["dedupe_dropped"] == 1
         assert [item["title"] for item in filtered["selected_items"]] == ["完全不同标题"]
 
+    def test_stage4_prompt_includes_summary_buffer_and_editorial_constraints(self, silent_logger):
+        candidates = [
+            {
+                "title": "测试标题",
+                "link": "https://example.com/1",
+                "summary": "原始摘要内容",
+                "priority_score": 0.8,
+            }
+        ]
+        config = _editorial_config()
+        config["ai"]["editorial_pipeline"]["selection"]["summary_max_len"] = 50
+        raw = "C001 | KEEP | 测试主体发布新规则 | 新规则落地，品牌投放需补齐授权披露。 | ok"
+        with patch("insightbot.editorial_pipeline.chat_completion", return_value=raw) as mock_llm:
+            result = select_for_category(
+                config=config,
+                category_name="💡 营销行业",
+                candidates=candidates,
+                logger=silent_logger,
+            )
+
+        assert result["status"] == "success"
+        prompt = mock_llm.call_args.kwargs["system_prompt"]
+        assert "40 字以内（不得超过 50 字）" in prompt
+        assert "禁止反问句" in prompt
+        assert "同一事件若有多篇报道，只保留信息量最高的一条" in prompt
+        assert "启示：" in prompt
+
+    def test_respects_per_section_max_items_override(self, silent_logger):
+        config = _editorial_config()
+        config["ai"]["editorial_pipeline"]["selection"]["max_selected_items"] = 5
+        config["sections"]["💡 营销行业"]["max_items"] = 3
+        candidates = [
+            {
+                "title": f"候选{i}",
+                "link": f"https://example.com/{i}",
+                "summary": "原始摘要",
+                "priority_score": 0.9 - i * 0.05,
+            }
+            for i in range(5)
+        ]
+        raw = "\n".join(
+            f"C00{i + 1} | KEEP | 品牌发布策略动作{i} | 具体措施落地，影响代理商服务方式。 | ok"
+            for i in range(5)
+        )
+        with patch("insightbot.editorial_pipeline.chat_completion", return_value=raw) as mock_llm:
+            result = select_for_category(
+                config=config,
+                category_name="💡 营销行业",
+                candidates=candidates,
+                logger=silent_logger,
+            )
+
+        assert len(result["selected_items"]) == 3
+        assert "保留最多 3 条" in mock_llm.call_args.kwargs["system_prompt"]
+
     def test_returns_empty_when_no_candidates(self, silent_logger):
         config = _editorial_config()
         result = select_for_category(
@@ -1410,6 +1478,145 @@ class TestRunEditorialPipeline:
         assert "assignment_result" in result
         assert "category_results" in result
         assert "final_markdown" in result
+
+    def test_curates_global_total_items_via_ai_when_over_limit(self, silent_logger, caplog):
+        config = _editorial_config()
+        config["sections"]["📢 政策导向"] = {
+            "keywords": [],
+            "source_hints": ["📢 政策导向"],
+            "prompt": "政策规则",
+            "max_items": 3,
+        }
+        config["ai"]["editorial_pipeline"]["max_total_items"] = 8
+
+        def _cand(slug: str):
+            return {"title": slug, "link": f"https://example.com/{slug}", "summary": "s", "priority_score": 0.9}
+
+        cat_map = {
+            "💡 营销行业": [_cand("m1"), _cand("m2"), _cand("m3"), _cand("m4")],
+            "🤖 数智前沿": [_cand("a1"), _cand("a2"), _cand("a3"), _cand("a4")],
+            "📢 政策导向": [_cand("p1"), _cand("p2"), _cand("p3")],
+        }
+
+        def fake_select(*, config, category_name, candidates, logger):
+            items = [
+                {
+                    "title": c["title"],
+                    "url": c["link"],
+                    "summary": "事实动作与业务影响说明",
+                    "image_url": "",
+                }
+                for c in candidates
+            ]
+            from insightbot.smart_brief_runner import _render_markdown
+            return {
+                "status": "success",
+                "selected_items": items,
+                "preview_markdown": _render_markdown(category_name, items),
+                "candidate_count": len(candidates),
+                "batches": [],
+                "selection_mode": "ai_final_edit",
+            }
+
+        # 11 items mapped C001..C011 in section order:
+        # C001..C004 (m1..m4), C005..C008 (a1..a4), C009..C011 (p1..p3)
+        curation_reply = "\n".join([
+            "C001 | KEEP | 保留",
+            "C002 | KEEP | 保留",
+            "C003 | KEEP | 保留",
+            "C004 | DROP | 较弱",
+            "C005 | KEEP | 保留",
+            "C006 | KEEP | 保留",
+            "C007 | KEEP | 保留",
+            "C008 | DROP | 重复",
+            "C009 | KEEP | 保留",
+            "C010 | KEEP | 保留",
+            "C011 | DROP | 较弱",
+        ])
+
+        with (
+            patch("insightbot.editorial_pipeline.build_global_candidates", return_value=[]),
+            patch(
+                "insightbot.editorial_pipeline.screen_global_candidates",
+                return_value={"ok": True, "screened": [{}], "error": None},
+            ),
+            patch(
+                "insightbot.editorial_pipeline.assign_candidates_to_categories",
+                return_value={"ok": True, "category_candidate_map": cat_map, "unassigned": [], "error": None},
+            ),
+            patch("insightbot.editorial_pipeline.select_for_category", side_effect=fake_select),
+            patch("insightbot.editorial_pipeline.chat_completion", return_value=curation_reply) as mock_llm,
+        ):
+            result = run_editorial_pipeline(config=config, logger=silent_logger)
+
+        mock_llm.assert_called_once()
+        assert result["ok"] is True
+        counts = {
+            cat: len(res["selected_items"])
+            for cat, res in result["category_results"].items()
+        }
+        assert counts == {"💡 营销行业": 3, "🤖 数智前沿": 3, "📢 政策导向": 2}
+        assert "https://example.com/m4" not in result["final_markdown"]
+        assert "https://example.com/a4" not in result["final_markdown"]
+        assert "https://example.com/p3" not in result["final_markdown"]
+        assert "https://example.com/p2" in result["final_markdown"]
+        assert "AI 全局总条数收口：11 -> 8 条（上限 8）" in caplog.text
+
+    def test_global_curation_retries_when_ai_exceeds_limit_and_falls_back_without_ranking(
+        self, silent_logger, caplog
+    ):
+        config = _editorial_config()
+        config["ai"]["editorial_pipeline"]["max_total_items"] = 4
+        cat_map = {
+            "💡 营销行业": [{"title": f"m{i}", "link": f"https://example.com/m{i}", "summary": "s", "priority_score": 0.9} for i in range(3)],
+            "🤖 数智前沿": [{"title": f"a{i}", "link": f"https://example.com/a{i}", "summary": "s", "priority_score": 0.8} for i in range(3)],
+        }
+
+        def fake_select(*, config, category_name, candidates, logger):
+            items = [{"title": c["title"], "url": c["link"], "summary": "摘要", "image_url": ""} for c in candidates]
+            from insightbot.smart_brief_runner import _render_markdown
+            return {"status": "success", "selected_items": items, "preview_markdown": _render_markdown(category_name, items)}
+
+        too_many_keeps = "\n".join(f"C00{i + 1} | KEEP | all" for i in range(6))
+        with (
+            patch("insightbot.editorial_pipeline.build_global_candidates", return_value=[]),
+            patch("insightbot.editorial_pipeline.screen_global_candidates", return_value={"ok": True, "screened": [{}], "error": None}),
+            patch("insightbot.editorial_pipeline.assign_candidates_to_categories", return_value={"ok": True, "category_candidate_map": cat_map, "unassigned": [], "error": None}),
+            patch("insightbot.editorial_pipeline.select_for_category", side_effect=fake_select),
+            patch("insightbot.editorial_pipeline.time.sleep"),
+            patch("insightbot.editorial_pipeline.chat_completion", return_value=too_many_keeps) as mock_llm,
+        ):
+            result = run_editorial_pipeline(config=config, logger=silent_logger)
+
+        assert mock_llm.call_count == 3
+        total = sum(len(res["selected_items"]) for res in result["category_results"].values())
+        assert total == 6
+        assert "AI 全局总条数收口失败，保留原板块终选 6 条" in caplog.text
+
+    def test_unset_max_total_items_keeps_all_selected_items(self, silent_logger):
+        config = _editorial_config()
+        cat_map = {
+            "💡 营销行业": [{"title": f"m{i}", "link": f"https://example.com/m{i}", "summary": "s", "priority_score": 0.9} for i in range(4)],
+            "🤖 数智前沿": [{"title": f"a{i}", "link": f"https://example.com/a{i}", "summary": "s", "priority_score": 0.9} for i in range(4)],
+        }
+
+        def fake_select(*, config, category_name, candidates, logger):
+            items = [{"title": c["title"], "url": c["link"], "summary": "摘要", "image_url": ""} for c in candidates]
+            from insightbot.smart_brief_runner import _render_markdown
+            return {"status": "success", "selected_items": items, "preview_markdown": _render_markdown(category_name, items)}
+
+        with (
+            patch("insightbot.editorial_pipeline.build_global_candidates", return_value=[]),
+            patch("insightbot.editorial_pipeline.screen_global_candidates", return_value={"ok": True, "screened": [{}], "error": None}),
+            patch("insightbot.editorial_pipeline.assign_candidates_to_categories", return_value={"ok": True, "category_candidate_map": cat_map, "unassigned": [], "error": None}),
+            patch("insightbot.editorial_pipeline.select_for_category", side_effect=fake_select),
+            patch("insightbot.editorial_pipeline.chat_completion") as mock_llm,
+        ):
+            result = run_editorial_pipeline(config=config, logger=silent_logger)
+
+        mock_llm.assert_not_called()
+        total = sum(len(res["selected_items"]) for res in result["category_results"].values())
+        assert total == 8
 
 
 # ---------- Rollout: enabled flag ----------
