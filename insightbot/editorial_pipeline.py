@@ -299,6 +299,24 @@ def _parse_summary_lines(
     return summaries
 
 
+def _parse_global_curation_lines(raw: str, valid_refs: set[str]) -> dict[str, dict]:
+    """Parse line output: C001 | KEEP|DROP | reason."""
+    decisions: dict[str, dict] = {}
+    for line in str(raw or "").splitlines():
+        parts = [part.strip() for part in re.split(r"\s*[|]\s*", line.strip(), maxsplit=2)]
+        if len(parts) < 2:
+            continue
+        ref = parts[0].lstrip("-* ").strip()
+        if ref not in valid_refs or ref in decisions:
+            continue
+        decision = parts[1].upper()
+        if decision not in {"KEEP", "DROP"}:
+            continue
+        reason = parts[2] if len(parts) > 2 else ""
+        decisions[ref] = {"status": decision, "reason": reason}
+    return decisions
+
+
 def _parse_final_edit_lines(
     raw: str,
     valid_refs: set[str],
@@ -1705,59 +1723,86 @@ def _remove_cross_category_duplicates(result: dict, seen_titles: list[str], cate
     return filtered_result
 
 
-def _apply_total_item_limit(
-    category_results: dict[str, dict],
+def _curate_global_total_items(
     *,
+    config: dict,
+    category_results: dict[str, dict],
     max_total_items: int | None,
-    score_by_url: dict[str, float],
     logger,
 ) -> dict[str, dict]:
-    """Enforce a global item cap across sections: guarantee 1 per non-empty section, then fill by priority_score."""
+    """Ask AI total editor to curate across sections when final KEEP total exceeds max_total_items."""
     if max_total_items is None:
         return category_results
 
-    active_sections = [
-        (cat_idx, cat, res["selected_items"])
-        for cat_idx, (cat, res) in enumerate(category_results.items())
-        if isinstance(res, dict) and res.get("status") == "success" and res.get("selected_items")
+    flat_entries: list[tuple[str, int, dict]] = [
+        (cat, item_idx, item)
+        for cat, res in category_results.items()
+        if isinstance(res, dict) and res.get("status") == "success"
+        for item_idx, item in enumerate(res.get("selected_items") or [])
     ]
-    total = sum(len(items) for _, _, items in active_sections)
-    if total <= max_total_items:
+    if len(flat_entries) <= max_total_items:
         return category_results
 
-    floor_entries = []
-    for cat_idx, cat, items in active_sections:
-        score = score_by_url.get(_normalize_result_url(items[0].get("url", "")), 0.5)
-        floor_entries.append((cat_idx, cat, 0, score))
+    ref_entries = {_candidate_ref(idx): entry for idx, entry in enumerate(flat_entries)}
+    input_text = "\n".join(
+        f"{ref} | 【{cat}】 | {item.get('title', '')} | {item.get('summary', '')}"
+        for ref, (cat, _, item) in ref_entries.items()
+    )
+    system_prompt = f"""你是资深营销情报总编辑。各板块终选目前共 {len(flat_entries)} 条，超过整期简报上限，请做最后一轮跨板块精选收口。
 
-    if len(floor_entries) <= max_total_items:
-        kept_keys = {(cat, item_idx) for _, cat, item_idx, _ in floor_entries}
-    else:
-        floor_entries.sort(key=lambda entry: (-entry[3], entry[0]))
-        kept_keys = {(cat, item_idx) for _, cat, item_idx, _ in floor_entries[:max_total_items]}
+【任务】
+- 从输入条目中保留 1 到 {max_total_items} 条（不得超过 {max_total_items} 条）。
+- 尽量确保每个仍有候选的板块至少保留 1 条高价值内容，不要整栏被挤空（除非该栏条目确实明显逊色或与其他板块重复）。
+- 优先淘汰跨板块同事件重复报道，以及业务/传播参考价值相对较弱的条目。
 
-    remaining_slots = max_total_items - len(kept_keys)
-    if remaining_slots > 0:
-        rest_entries = []
-        for cat_idx, cat, items in active_sections:
-            for item_idx, item in enumerate(items):
-                if (cat, item_idx) in kept_keys:
-                    continue
-                score = score_by_url.get(_normalize_result_url(item.get("url", "")), 0.5)
-                rest_entries.append((cat_idx, cat, item_idx, score))
-        rest_entries.sort(key=lambda entry: (-entry[3], entry[2], entry[0]))
-        for _, cat, item_idx, _ in rest_entries[:remaining_slots]:
-            kept_keys.add((cat, item_idx))
+【输出格式】
+每行固定为：
+C001 | KEEP | 简短保留理由
+C002 | DROP | 简短淘汰理由
 
+【关键限制】
+- 只能使用输入候选 ID，每条最多输出一行。
+- 不要修改标题或摘要，不要输出链接、Markdown 或 JSON。"""
+
+    kept_refs: list[str] = []
+    valid_refs = set(ref_entries)
+    for attempt in range(MAX_RETRIES):
+        try:
+            raw = chat_completion(
+                api_url=config["ai"]["api_url"],
+                api_key=config["ai"]["api_key"],
+                model=config["ai"]["model"],
+                system_prompt=system_prompt,
+                user_text=input_text,
+                temperature=0.1,
+                timeout_s=90,
+                json_mode=False,
+            )
+            parsed = _parse_global_curation_lines(raw, valid_refs)
+            candidate_kept = [
+                ref for ref in ref_entries
+                if parsed.get(ref, {}).get("status") == "KEEP"
+            ]
+            if 1 <= len(candidate_kept) <= max_total_items:
+                kept_refs = candidate_kept
+                break
+        except Exception as exc:
+            logger.warning(f"⚠️ AI 全局总条数收口调用失败（attempt {attempt + 1}/{MAX_RETRIES}）: {exc}")
+        if attempt < MAX_RETRIES - 1:
+            time.sleep(RETRY_DELAY_S)
+
+    if not kept_refs:
+        logger.warning(f"⚠️ AI 全局总条数收口失败，保留原板块终选 {len(flat_entries)} 条")
+        return category_results
+
+    kept_keys = {(ref_entries[ref][0], ref_entries[ref][1]) for ref in kept_refs}
     rebuilt: dict[str, dict] = {}
-    kept_total = 0
     for cat, res in category_results.items():
         if not isinstance(res, dict) or res.get("status") != "success" or not res.get("selected_items"):
             rebuilt[cat] = res
             continue
         orig_items = res["selected_items"]
         kept = [item for idx, item in enumerate(orig_items) if (cat, idx) in kept_keys]
-        kept_total += len(kept)
         if len(kept) == len(orig_items):
             rebuilt[cat] = res
             continue
@@ -1768,7 +1813,7 @@ def _apply_total_item_limit(
         updated["global_cap_dropped"] = len(orig_items) - len(kept)
         rebuilt[cat] = updated
 
-    logger.info(f"📏 全局总条数收口：{total} -> {kept_total} 条（上限 {max_total_items}）")
+    logger.info(f"📏 AI 全局总条数收口：{len(flat_entries)} -> {len(kept_refs)} 条（上限 {max_total_items}）")
     return rebuilt
 
 
@@ -1831,14 +1876,9 @@ def run_editorial_pipeline(*, config: dict, logger) -> dict:
     # Stage 4: 板块最终精选
     logger.info("✂️  Stage 4: 板块最终精选")
     category_results: dict[str, dict] = {}
-    score_by_url: dict[str, float] = {}
 
     for category in _get_sections_config(config).keys():
         cat_candidates = assignment_result["category_candidate_map"].get(category, [])
-        for candidate in cat_candidates:
-            url = _normalize_result_url(candidate.get("link", ""))
-            if url:
-                score_by_url[url] = float(candidate.get("priority_score", 0.5) or 0.5)
         if not cat_candidates:
             logger.info(f"  🈳 【{category}】无候选，跳过")
             continue
@@ -1852,10 +1892,10 @@ def run_editorial_pipeline(*, config: dict, logger) -> dict:
         )
         category_results[category] = result
 
-    category_results = _apply_total_item_limit(
-        category_results,
+    category_results = _curate_global_total_items(
+        config=config,
+        category_results=category_results,
         max_total_items=_get_max_total_items(config),
-        score_by_url=score_by_url,
         logger=logger,
     )
 
