@@ -461,6 +461,23 @@ def _get_sections_config(config: dict) -> dict:
     return (config.get("sections", {}) or {}) if config.get("sections") else (config.get("feeds", {}) or {})
 
 
+def _get_section_max_items(config: dict, category_name: str, default_max: int) -> int:
+    section_cfg = _get_sections_config(config).get(category_name, {}) or {}
+    if isinstance(section_cfg, dict):
+        raw = section_cfg.get("max_items")
+        if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+            return raw
+    return default_max
+
+
+def _get_max_total_items(config: dict) -> int | None:
+    editorial_config = (config.get("ai", {}) or {}).get("editorial_pipeline", {}) or {}
+    raw = editorial_config.get("max_total_items")
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+        return raw
+    return None
+
+
 def _get_search_config(config: dict) -> dict:
     sources = config.get("sources", {}) or {}
     if isinstance(sources.get("search"), dict):
@@ -1397,7 +1414,7 @@ def select_for_category(
 ):
     """板块最终输出：AI 终筛并生成标题/摘要，代码只校验和渲染。"""
     settings = _get_final_selection_settings(config)
-    max_items = settings["max_selected_items"]
+    max_items = _get_section_max_items(config, category_name, settings["max_selected_items"])
     title_max_len = settings["title_max_len"]
     summary_max_len = settings["summary_max_len"]
 
@@ -1688,6 +1705,73 @@ def _remove_cross_category_duplicates(result: dict, seen_titles: list[str], cate
     return filtered_result
 
 
+def _apply_total_item_limit(
+    category_results: dict[str, dict],
+    *,
+    max_total_items: int | None,
+    score_by_url: dict[str, float],
+    logger,
+) -> dict[str, dict]:
+    """Enforce a global item cap across sections: guarantee 1 per non-empty section, then fill by priority_score."""
+    if max_total_items is None:
+        return category_results
+
+    active_sections = [
+        (cat_idx, cat, res["selected_items"])
+        for cat_idx, (cat, res) in enumerate(category_results.items())
+        if isinstance(res, dict) and res.get("status") == "success" and res.get("selected_items")
+    ]
+    total = sum(len(items) for _, _, items in active_sections)
+    if total <= max_total_items:
+        return category_results
+
+    floor_entries = []
+    for cat_idx, cat, items in active_sections:
+        score = score_by_url.get(_normalize_result_url(items[0].get("url", "")), 0.5)
+        floor_entries.append((cat_idx, cat, 0, score))
+
+    if len(floor_entries) <= max_total_items:
+        kept_keys = {(cat, item_idx) for _, cat, item_idx, _ in floor_entries}
+    else:
+        floor_entries.sort(key=lambda entry: (-entry[3], entry[0]))
+        kept_keys = {(cat, item_idx) for _, cat, item_idx, _ in floor_entries[:max_total_items]}
+
+    remaining_slots = max_total_items - len(kept_keys)
+    if remaining_slots > 0:
+        rest_entries = []
+        for cat_idx, cat, items in active_sections:
+            for item_idx, item in enumerate(items):
+                if (cat, item_idx) in kept_keys:
+                    continue
+                score = score_by_url.get(_normalize_result_url(item.get("url", "")), 0.5)
+                rest_entries.append((cat_idx, cat, item_idx, score))
+        rest_entries.sort(key=lambda entry: (-entry[3], entry[2], entry[0]))
+        for _, cat, item_idx, _ in rest_entries[:remaining_slots]:
+            kept_keys.add((cat, item_idx))
+
+    rebuilt: dict[str, dict] = {}
+    kept_total = 0
+    for cat, res in category_results.items():
+        if not isinstance(res, dict) or res.get("status") != "success" or not res.get("selected_items"):
+            rebuilt[cat] = res
+            continue
+        orig_items = res["selected_items"]
+        kept = [item for idx, item in enumerate(orig_items) if (cat, idx) in kept_keys]
+        kept_total += len(kept)
+        if len(kept) == len(orig_items):
+            rebuilt[cat] = res
+            continue
+        updated = dict(res)
+        updated["selected_items"] = kept
+        updated["preview_markdown"] = _render_markdown(cat, kept) if kept else ""
+        updated["status"] = "success" if kept else "empty"
+        updated["global_cap_dropped"] = len(orig_items) - len(kept)
+        rebuilt[cat] = updated
+
+    logger.info(f"📏 全局总条数收口：{total} -> {kept_total} 条（上限 {max_total_items}）")
+    return rebuilt
+
+
 # ---------- Orchestration ----------
 
 
@@ -1746,11 +1830,15 @@ def run_editorial_pipeline(*, config: dict, logger) -> dict:
 
     # Stage 4: 板块最终精选
     logger.info("✂️  Stage 4: 板块最终精选")
-    category_results = {}
-    final_blocks = []
+    category_results: dict[str, dict] = {}
+    score_by_url: dict[str, float] = {}
 
     for category in _get_sections_config(config).keys():
         cat_candidates = assignment_result["category_candidate_map"].get(category, [])
+        for candidate in cat_candidates:
+            url = _normalize_result_url(candidate.get("link", ""))
+            if url:
+                score_by_url[url] = float(candidate.get("priority_score", 0.5) or 0.5)
         if not cat_candidates:
             logger.info(f"  🈳 【{category}】无候选，跳过")
             continue
@@ -1764,6 +1852,15 @@ def run_editorial_pipeline(*, config: dict, logger) -> dict:
         )
         category_results[category] = result
 
+    category_results = _apply_total_item_limit(
+        category_results,
+        max_total_items=_get_max_total_items(config),
+        score_by_url=score_by_url,
+        logger=logger,
+    )
+
+    final_blocks = []
+    for category, result in category_results.items():
         if result.get("status") == "success" and result.get("preview_markdown"):
             final_blocks.append(result["preview_markdown"])
             logger.info(f"  ✅ 【{category}】最终输出 {len(result.get('selected_items', []))} 条")

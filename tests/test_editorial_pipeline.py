@@ -1330,6 +1330,34 @@ class TestSelectForCategory:
         assert "同一事件若有多篇报道，只保留信息量最高的一条" in prompt
         assert "启示：" in prompt
 
+    def test_respects_per_section_max_items_override(self, silent_logger):
+        config = _editorial_config()
+        config["ai"]["editorial_pipeline"]["selection"]["max_selected_items"] = 5
+        config["sections"]["💡 营销行业"]["max_items"] = 3
+        candidates = [
+            {
+                "title": f"候选{i}",
+                "link": f"https://example.com/{i}",
+                "summary": "原始摘要",
+                "priority_score": 0.9 - i * 0.05,
+            }
+            for i in range(5)
+        ]
+        raw = "\n".join(
+            f"C00{i + 1} | KEEP | 品牌发布策略动作{i} | 具体措施落地，影响代理商服务方式。 | ok"
+            for i in range(5)
+        )
+        with patch("insightbot.editorial_pipeline.chat_completion", return_value=raw) as mock_llm:
+            result = select_for_category(
+                config=config,
+                category_name="💡 营销行业",
+                candidates=candidates,
+                logger=silent_logger,
+            )
+
+        assert len(result["selected_items"]) == 3
+        assert "保留最多 3 条" in mock_llm.call_args.kwargs["system_prompt"]
+
     def test_returns_empty_when_no_candidates(self, silent_logger):
         config = _editorial_config()
         result = select_for_category(
@@ -1450,6 +1478,96 @@ class TestRunEditorialPipeline:
         assert "assignment_result" in result
         assert "category_results" in result
         assert "final_markdown" in result
+
+    def test_applies_max_total_items_cap_with_section_floor_and_priority(self, silent_logger, caplog):
+        config = _editorial_config()
+        config["sections"]["📢 政策导向"] = {
+            "keywords": [],
+            "source_hints": ["📢 政策导向"],
+            "prompt": "政策规则",
+            "max_items": 3,
+        }
+        config["ai"]["editorial_pipeline"]["max_total_items"] = 8
+
+        def _cand(slug: str, score: float):
+            return {"title": slug, "link": f"https://example.com/{slug}", "summary": "s", "priority_score": score}
+
+        cat_map = {
+            "💡 营销行业": [_cand("m1", 0.95), _cand("m2", 0.90), _cand("m3", 0.85), _cand("m4", 0.60)],
+            "🤖 数智前沿": [_cand("a1", 0.92), _cand("a2", 0.88), _cand("a3", 0.82), _cand("a4", 0.55)],
+            "📢 政策导向": [_cand("p1", 0.58), _cand("p2", 0.52), _cand("p3", 0.50)],
+        }
+
+        def fake_select(*, config, category_name, candidates, logger):
+            items = [
+                {
+                    "title": c["title"],
+                    "url": c["link"],
+                    "summary": "事实动作与业务影响说明",
+                    "image_url": "",
+                }
+                for c in candidates
+            ]
+            from insightbot.smart_brief_runner import _render_markdown
+            return {
+                "status": "success",
+                "selected_items": items,
+                "preview_markdown": _render_markdown(category_name, items),
+                "candidate_count": len(candidates),
+                "batches": [],
+                "selection_mode": "ai_final_edit",
+            }
+
+        with (
+            patch("insightbot.editorial_pipeline.build_global_candidates", return_value=[]),
+            patch(
+                "insightbot.editorial_pipeline.screen_global_candidates",
+                return_value={"ok": True, "screened": [{}], "error": None},
+            ),
+            patch(
+                "insightbot.editorial_pipeline.assign_candidates_to_categories",
+                return_value={"ok": True, "category_candidate_map": cat_map, "unassigned": [], "error": None},
+            ),
+            patch("insightbot.editorial_pipeline.select_for_category", side_effect=fake_select),
+        ):
+            result = run_editorial_pipeline(config=config, logger=silent_logger)
+
+        assert result["ok"] is True
+        counts = {
+            cat: len(res["selected_items"])
+            for cat, res in result["category_results"].items()
+        }
+        assert sum(counts.values()) == 8
+        # p1 (0.58) is kept via non-empty section floor; remaining 5 slots go to
+        # m2(0.90), a2(0.88), m3(0.85), a3(0.82), m4(0.60) over a4(0.55), p2(0.52), p3(0.50)
+        assert counts == {"💡 营销行业": 4, "🤖 数智前沿": 3, "📢 政策导向": 1}
+        assert "https://example.com/a4" not in result["final_markdown"]
+        assert "https://example.com/p2" not in result["final_markdown"]
+        assert "https://example.com/p1" in result["final_markdown"]
+        assert "全局总条数收口：11 -> 8 条（上限 8）" in caplog.text
+
+    def test_unset_max_total_items_keeps_all_selected_items(self, silent_logger):
+        config = _editorial_config()
+        cat_map = {
+            "💡 营销行业": [{"title": f"m{i}", "link": f"https://example.com/m{i}", "summary": "s", "priority_score": 0.9} for i in range(4)],
+            "🤖 数智前沿": [{"title": f"a{i}", "link": f"https://example.com/a{i}", "summary": "s", "priority_score": 0.9} for i in range(4)],
+        }
+
+        def fake_select(*, config, category_name, candidates, logger):
+            items = [{"title": c["title"], "url": c["link"], "summary": "摘要", "image_url": ""} for c in candidates]
+            from insightbot.smart_brief_runner import _render_markdown
+            return {"status": "success", "selected_items": items, "preview_markdown": _render_markdown(category_name, items)}
+
+        with (
+            patch("insightbot.editorial_pipeline.build_global_candidates", return_value=[]),
+            patch("insightbot.editorial_pipeline.screen_global_candidates", return_value={"ok": True, "screened": [{}], "error": None}),
+            patch("insightbot.editorial_pipeline.assign_candidates_to_categories", return_value={"ok": True, "category_candidate_map": cat_map, "unassigned": [], "error": None}),
+            patch("insightbot.editorial_pipeline.select_for_category", side_effect=fake_select),
+        ):
+            result = run_editorial_pipeline(config=config, logger=silent_logger)
+
+        total = sum(len(res["selected_items"]) for res in result["category_results"].values())
+        assert total == 8
 
 
 # ---------- Rollout: enabled flag ----------
