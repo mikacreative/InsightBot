@@ -1,7 +1,7 @@
 # Runtime Config Inventory
 
-Status: dev cleanup baseline
-Date: 2026-06-01
+Status: main production baseline
+Date: 2026-12-02
 Scope: local `dev` after syncing Tencent Cloud trusted production configs
 
 This document records the current runtime configuration shape before restructuring. It is an inventory and cleanup plan only; it does not change runtime behavior.
@@ -42,7 +42,9 @@ The production runtime currently uses the root-level `tasks.json` task:
 | RSS sources | `29` |
 | Search provider | `baidu` |
 | Search queries | `2` |
-| Sections | `💡 营销行业`, `🤖 数智前沿`, `📢 政策导向` |
+| Sections | `💡 营销行业` (`max_items: 4`), `🤖 数智前沿` (`max_items: 4`), `📢 政策导向` (`max_items: 3`) |
+| Global cap | `pipeline_config.max_total_items: 8` |
+| AI model | `deepseek-v4.1-flash-1017` (`dmxapi.cn`) |
 
 This production `tasks.json` is newer and more complete than the older local sample shape, so it should be treated as the current canonical runtime task config.
 
@@ -83,7 +85,7 @@ Compatibility paths still present:
 
 Current risks:
 
-- `config.content.json` is tracked, but current production content differs from Git and behaves like runtime state.
+- `config.content.json` is gitignored runtime config; `config/examples/config.content.example.json` is the tracked template, and production runtime content lives only on the server. Note that `editorial_pipeline.py` ignores `ai.system_prompt` in `config.content.json` and uses its built-in stage templates plus per-section `sections.<name>.prompt` in `tasks.json`.
 - `config.local.*` and root runtime JSON files duplicate some concerns.
 - Documentation still contains mixed old/new config language.
 - UI/debug code still exposes some `feeds` terminology even though `sources` / `sections` are canonical.
@@ -135,5 +137,5 @@ Responsibilities:
 - Do not commit `config.secrets.json`, `.env.local`, or backup snapshots.
 - Do not overwrite production runtime configs from local files without first backing up `/root/back-up/insightbot-trusted-configs/latest/`.
 - Do not reset the cloud worktree without restoring trusted runtime configs afterward.
-- Treat `config.content.json` as sensitive runtime drift until it is intentionally converted to an ignored runtime file with a tracked example.
+- Keep `config.content.json` ignored as sensitive runtime state and track non-sensitive defaults only in `config/examples/config.content.example.json`.
 - Keep formal product docs clean; cleanup logs and migration notes belong in docs like this one or in worklogs.

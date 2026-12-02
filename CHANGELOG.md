@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased (2026-12-02)
+
+### Production Hardening & Editorial Upgrades (`main` / PR #21–#26)
+- **Stage 1 Freshness & RSS Tiered Verification (`insightbot/article_freshness.py`)**: Search candidates require HTML-verified publication dates (fail-closed) and skip search landing pages (`weixin.sogou.com/weixin`, `baidu.com/s`); RSS entries pre-prune `>24h` by timezone-aware RSS timestamp, fetch HTML when `<=24h` or missing RSS timestamp (HTML overrides stale RSS), and fall back to a valid 24h RSS date only when HTML returns `None`. Added publisher date fallbacks for `chinanews.com.cn`, `gov.cn`, `meihua.info`, `woshipm.com`, `jiemian.com`, and `199it.com`.
+- **WeCom App Delivery Budget & URL Normalization**: Updated `WECOM_SOFT_LIMIT_BYTES = 1950` in `insightbot/channel_rendering.py` to fit WeCom App `cgi-bin/message/send` 2048 UTF-8 byte cap without clipping; `_normalize_result_url()` in `insightbot/smart_brief_runner.py` strips `utm_*` tracking parameters before dedupe and output.
+- **Per-Section Caps, AI Global Curation & Stage 2–4 Prompt Contracts**: Added `sections.<name>.max_items`, task-level `pipeline_config.max_total_items` (enforced by AI total-editor curation `_curate_global_total_items()`), Stage 4 overlong-summary repair, and upgraded Stage 2/3/4 prompts (`Daily_brief` runs `4/4/3` section caps and `8` total items).
+- **Gateway Health Probe**: Production deploy checks `http://127.0.0.1:8501/insightbot/_stcore/health` expecting HTTP 200 (`scripts/check_streamlit_health.sh`) under GitHub Environment `Production`.
+
 ## Unreleased (2026-06-01)
 
 ### Editorial Pipeline AI-First Rewrite

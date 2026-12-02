@@ -25,8 +25,10 @@
 | `insightbot/scheduler.py` | 内置调度器（小时/分钟调度 + 70s 幂等保护） |
 | `insightbot/task_runner.py` | 任务执行引擎（dry_run / 真实发送） |
 | `insightbot/migrate.py` | v1 → v2 自动迁移 |
+| `insightbot/article_freshness.py` | Stage 1 发布日期分级核验与搜索着陆页过滤 |
+| `insightbot/screen.py` | 候选标准化、链接去重、过滤与筛选辅助 |
 | `insightbot/editorial_pipeline.py` | Editorial Pipeline（默认主流程） |
-| `insightbot/smart_brief_runner.py` | 经典简报流程 |
+| `insightbot/smart_brief_runner.py` | 经典简报流程与 URL `utm_*` 规范化 |
 | `scripts/app.py` | Streamlit 管理台（当前为 7 个主标签页） |
 
 - **多任务多频道**：每个任务独立配置 feeds、pipeline、channels、schedule
@@ -37,7 +39,7 @@
 
 ### 当前发送策略
 
-- `wecom`：发送前按 UTF-8 字节预算自动分片，避免中文 Markdown 在企业微信侧被截断
+- `wecom`：企业微信应用消息（`cgi-bin/message/send`）单条 Markdown 上限为 **2048 UTF-8 字节**，发送层按 `WECOM_SOFT_LIMIT_BYTES = 1950` 分片预算并预留续篇后缀，避免中文内容在企微侧被截断；URL 在去重与输出前会剥离 `utm_*` 跟踪参数
 - `feishu_app`：优先走 `interactive` 卡片；超长内容会拆成多张连续卡片
 - `feishu_bot`：保持轻量文本 fallback，适合作为兜底通知渠道
 
@@ -116,9 +118,11 @@
         "search": { "enabled": true, "provider": "baidu", "queries": [{ "keywords": "AI 营销", "section_hints": ["🤖 数智前沿"], "max_results": 10 }] }
       },
       "sections": {
-        "💡 营销行业": { "prompt": "...", "keywords": ["营销"], "source_hints": ["marketing"] }
+        "💡 营销行业": { "prompt": "...", "keywords": ["营销"], "source_hints": ["marketing"], "max_items": 4 }
       },
-      "pipeline_config": {},
+      "pipeline_config": {
+        "max_total_items": 8
+      },
       "channels": ["wecom_main"],
       "schedule": { "hour": 8, "minute": 0 }
     }
@@ -126,7 +130,7 @@
 }
 ```
 
-> 当前 `dev-editorial` 开发基线已经把任务模型主入口切到：
+> `main` 生产基线已把任务模型主入口切到：
 >
 > - `sources`
 > - `sections`

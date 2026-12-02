@@ -19,15 +19,16 @@ Rationale on record: on 2026-10-12 five PRs (`#15`–`#19`) were merged into `ma
 
 ## Current Production Shape
 
-- Local repo: `/Users/mikawang/Documents/GitHub/InsightBot`
-- Production host: `ubuntu@111.229.166.6`
-- Production path: `/home/ubuntu/marketing_bot`
+- Local repos: `/Users/mikawang/Projects/InsightBot` (main working repo) and branch worktrees such as `/Users/mikawang/Projects/InsightBot-pubdate`
+- Production host: `ubuntu@111.229.166.6` (SSH key: `/Users/mikawang/.ssh/macmini_tencent`)
+- Production path: `/home/ubuntu/marketing_bot` (Python `3.12.3`)
 - Production branch: `main`
+- Active AI model in production: `deepseek-v4.1-flash-1017` via `https://www.dmxapi.cn/v1/chat/completions`
 - Verify the latest production commit live before and after each deployment; do not rely on a stale recorded hash.
 - Production services:
-  - `insightbot-web.service` runs Streamlit on port `8501`
+  - `insightbot-web.service` runs Streamlit on `127.0.0.1:8501` behind `/insightbot/`
   - `insightbot-scheduler.service` runs the scheduler
-- Production runtime files such as `tasks.json`, `channels.json`, `config.content.json`, `config.secrets.json`, and `data/` may differ from local Git state. Do not overwrite them blindly.
+- Production runtime files such as `tasks.json`, `channels.json`, `config.content.json`, `config.secrets.json`, and `data/` are environment-specific. Do not overwrite them blindly; note that `editorial_pipeline.py` ignores `config.content.json`'s `ai.system_prompt` and uses its built-in stage templates plus `tasks.json` `sections.<name>.prompt`.
 
 ## Tencent Cloud Gateway Readiness
 
@@ -46,17 +47,15 @@ Gateway readiness is not required for local UI iteration on `8502`, but it is re
 
 ## Safe Deployment Pattern
 
-Production can be deployed automatically through GitHub Actions:
+Production is deployed through GitHub Actions (`.github/workflows/deploy-production.yml`, see `docs/github_actions_production_deploy.md`):
 
-- Workflow: `.github/workflows/deploy-production.yml`
-- Docs: `docs/github_actions_production_deploy.md`
-- The workflow must preserve runtime config files exactly like the manual deployment pattern below.
-- If GitHub Environment `production` has no required reviewers, every push to `main` deploys automatically after tests pass.
+- GitHub Environment `Production` enforces required reviewer approval (`mikacreative`) after tests pass.
+- Preserve runtime config files (`config.content.json`, `tasks.json`, `channels.json`) around Git updates.
 
-Before updating Tencent Cloud production, always inspect the remote working tree:
+Before updating Tencent Cloud production, inspect the remote working tree:
 
 ```bash
-ssh -i /Users/mikawang/.ssh/mika.pem ubuntu@111.229.166.6 \
+ssh -i /Users/mikawang/.ssh/macmini_tencent ubuntu@111.229.166.6 \
   'sudo bash -lc "cd /home/ubuntu/marketing_bot && git branch --show-current && git rev-parse HEAD && git status --short"'
 ```
 
@@ -69,64 +68,24 @@ cd /home/ubuntu/marketing_bot
 cp config.content.json /root/back-up/main-hotfix-$stamp/config.content.json
 cp -f tasks.json /root/back-up/main-hotfix-$stamp/tasks.json 2>/dev/null || true
 cp -f channels.json /root/back-up/main-hotfix-$stamp/channels.json 2>/dev/null || true
-git fetch origin
-git reset --hard origin/main
+git fetch origin && git reset --hard origin/main
 cp /root/back-up/main-hotfix-$stamp/config.content.json /home/ubuntu/marketing_bot/config.content.json
-systemctl restart insightbot-web.service
-systemctl restart insightbot-scheduler.service
+systemctl restart insightbot-web.service insightbot-scheduler.service
 ```
 
-After deployment, verify:
+After deployment, verify service status and the prefixed Streamlit health endpoint (expect HTTP `200`, matching `scripts/check_streamlit_health.sh`):
 
 ```bash
 systemctl is-active insightbot-web.service
 systemctl is-active insightbot-scheduler.service
-curl -I -s http://127.0.0.1:8501 | head -n 5
+curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8501/insightbot/_stcore/health
 ```
 
-## Frontend Incident: 2026-05-19
+## Frontend & WeCom Delivery Guardrails
 
-### What Happened
-
-The production Streamlit console failed when running RSS health checks:
-
-```text
-UnboundLocalError: cannot access local variable 'active_task_name' where it is not associated with a value
-```
-
-The code referenced `active_task_name` in the No Push Diagnosis block before assigning it later in the same tab body. It only surfaced on the RSS health path because that branch executed the diagnosis block before the later assignment.
-
-### How To Avoid It
-
-- In `scripts/app.py`, define cross-section display variables immediately after task selection/state loading, before any conditional tab branches use them.
-- Do not introduce variables inside a lower UI block if an earlier conditional block may also need them.
-- For Streamlit tabs, test the exact affected workflow, not just page load. For this incident, page load was not enough; the path was `验证与调试 -> 立即刷新健康度 -> No Push Diagnosis`.
-- After frontend changes, run at least:
-
-```bash
-PYTHONPATH=. streamlit run scripts/app.py --server.headless true --server.port 8502
-```
-
-Then use browser automation or the in-app browser to check the relevant tab and button path.
-
-## Channel Delivery Incident: 2026-05-19
-
-### What Happened
-
-The WeCom production push still showed clipped content after channel-aware rendering was added. The task configuration was not the primary cause. The real issue was that `wecom` chunking used Python character length, while Chinese Markdown delivery is constrained closer to UTF-8 byte size. A message that looked safe by character count could exceed the WeCom payload budget and get truncated by the channel.
-
-### How To Avoid It
-
-- For WeCom Markdown, budget chunks by `len(content.encode("utf-8"))`, not `len(content)`.
-- Reserve bytes for continuation hints such as `(2/2)` before packing chunks.
-- Keep tests that assert byte size, not only character count:
-
-```python
-assert len(message.content.encode("utf-8")) <= WECOM_SOFT_LIMIT_BYTES
-```
-
-- When validating a real Chinese brief, inspect both character length and byte length. A 1,700 character Chinese brief can already be around 3,600 bytes before headers.
-- If a production push is clipped mid-sentence, check delivery rendering first, then task config. Do not assume the pipeline generated a broken final brief until the sent payload sizes are known.
+- **Streamlit state scope**: define cross-section display variables (e.g., `active_task_name`) right after task/state loading before conditional tab branches use them, and verify interactive paths (such as `验证与调试 -> 立即刷新健康度`) after `scripts/app.py` edits.
+- **WeCom UTF-8 byte budget**: WeCom App (`cgi-bin/message/send`) enforces a hard **2048 UTF-8 byte** limit per markdown message. Budget chunks by `len(content.encode("utf-8"))` against `WECOM_SOFT_LIMIT_BYTES = 1950` in `insightbot/channel_rendering.py`, reserve space for continuation hints such as `(2/2)`, assert `len(message.content.encode("utf-8")) <= WECOM_SOFT_LIMIT_BYTES`, and strip `utm_*` tracking parameters via `_normalize_result_url()`.
+- When production delivery clips mid-sentence, inspect built payload UTF-8 byte length before suspecting the editorial prompt.
 
 ## Editorial AI Output Contract
 
@@ -157,12 +116,14 @@ C002 | DROP | - | - | reason
 - Code must reject invalid final protocol, empty fields, overlong fields, clearly truncated titles, and generic code-fallback-like summaries. If AI repair fails, drop the item or section rather than generating fallback copy.
 - Keep JSON parsers only for compatibility tests or old utilities. New production editorial pipeline paths should not depend on AI returning valid JSON.
 
-## Editorial Validation Rules
+## Editorial Validation & Stage 1 Freshness Rules
 
-- Treat `max_selected_items` as an upper bound only. Do not backfill a section to 5 items if AI does not keep enough candidates.
+- **Stage 1 freshness (`insightbot/article_freshness.py`)**: Skip search landing pages (`_is_search_landing_page`: `weixin.sogou.com/weixin`, `baidu.com/s`). Search candidates fail-closed on HTML publication date. RSS entries pre-prune `>24h` using timezone-aware RSS dates (`RFC 2822 -0000` as UTC, `struct_time` via `calendar.timegm`), fetch HTML when `<=24h` or missing RSS date (HTML overrides stale RSS), and fall back to a valid 24h RSS date only when HTML returns `None`.
+- Treat `sections.<name>.max_items` (production `Daily_brief`: `4` / `4` / `3`) and `max_selected_items` as upper bounds only; never backfill sections.
+- Treat `pipeline_config.max_total_items` (production `Daily_brief`: `8`) as an AI total-editor curation pass (`_curate_global_total_items()`), not deterministic code truncation.
 - Stage 4 code validation is a protocol and safety gate, not an editorial gate. It should not use hard-coded topic rules to override AI's final content selection.
-- Do not generate fallback insights such as `title + 需关注其对...影响`. That pattern caused production summaries to repeat clipped titles and produce meaningless analysis.
-- Do not truncate titles before Stage 4 final AI editing. If the final title is too long or visibly clipped, ask AI to repair; if repair fails, drop it.
+- Do not generate fallback insights such as `title + 需关注其对...影响`.
+- Do not truncate titles or summaries deterministically; if Stage 4 output exceeds length bounds or is visibly clipped, ask AI to repair (`_repair_overlong_summary` / title repair) and drop if repair fails.
 - `🤖 数智前沿` should keep AI, ecommerce search, platform product changes, content platform mechanisms, and practical marketing-facing AI use cases.
 - `🤖 数智前沿` should reject generic platform/business-model essays such as "users are the product" unless they include a concrete product, algorithm, search, ecommerce, or platform mechanism change.
 - `🤖 数智前沿` should reject hard-tech or infrastructure-only items such as chips, quantum, trusted communication, compute, and foundational security unless they clearly land in marketing, ecommerce, content, search, or platform usage.
@@ -170,14 +131,9 @@ C002 | DROP | - | - | reason
 - `📢 政策导向` should keep rules that affect enterprises, brands, advertising, public relations, consumer rights, data security, AI tools, platform operations, city/commercial space, or brand reputation.
 - `💡 营销行业` should reject pure tech expo, robotics, hard AI infrastructure, and broad governance items unless there is an explicit marketing, brand, consumer, ecommerce, content, campaign, or platform angle.
 
-## Known Source Health Issues
+## Source Health Guardrail
 
-The latest production dry-runs on 2026-05-29 still showed source-layer warnings that are independent from editorial filtering:
-
-- `https://madbrief.com/feed` fails SSL verification because of a self-signed certificate.
-- Some local aggregation endpoints under `http://localhost:1200`, including `mittrchina/index` and `gov/zhengce/zuixin`, may timeout or return `503`.
-
-Do not treat these warnings as editorial pipeline failures. Track them separately as source-health work.
+- Do not treat upstream RSS/feed warnings (e.g., third-party SSL errors or `http://localhost:1200` timeouts/503s) as editorial pipeline failures; track and remediate source health separately.
 
 ## Local Verification Commands
 
@@ -217,5 +173,5 @@ Both local and production currently use task id `Daily_brief`. If a task id chan
 ## Git Hygiene
 
 - The working tree may contain user edits. Do not revert unrelated changes.
-- Prefer a temporary worktree when merging to `main` or `dev-editorial` while the main local worktree is dirty.
+- Prefer a temporary worktree when preparing changes for `main` or feature branches while another local worktree is dirty.
 - Do not commit secrets. `channels.json`, `tasks.json`, `config.secrets.json`, and production runtime data are environment-specific.
