@@ -1,0 +1,202 @@
+"""CLI entrypoint for the Unified Adaptive Intelligence Briefing Engine (MVP)."""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+from pathlib import Path
+import secrets
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from .connectors import collect_all
+from .delivery import poll_imap_replies, process_feedback, publish_evidence_page, record_episode, send_brief_email
+from .models import load_memory, load_profile, project_dir
+from .renderer import render_email_html, render_email_text, render_evidence_html
+from .synthesizer import synthesize_brief
+
+TZ = ZoneInfo("Asia/Shanghai")
+
+
+def run_issue(
+    project_id: str,
+    *,
+    round_label: str | None = None,
+    window_label: str | None = None,
+    send_email: bool = True,
+    publish_web: bool = True,
+    poll_replies_first: bool = True,
+    state_root: Path | None = None,
+) -> dict[str, Any]:
+    """Execute one full adaptive briefing round: poll replies -> collect -> synthesize -> publish -> email -> record."""
+    pdir = project_dir(project_id, root=state_root)
+    poll_summary: dict[str, Any] = {"status": "skipped"}
+    if poll_replies_first:
+        try:
+            poll_summary = poll_imap_replies(pdir)
+        except Exception as exc:
+            poll_summary = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
+
+    profile = load_profile(pdir)
+    memory = load_memory(pdir)
+    delivery_cfg = profile.get("delivery") or {}
+    effective_window = (
+        str(window_label).strip()
+        if window_label
+        else str(delivery_cfg.get("window_label") or "近 30 天公开网页与社媒")
+    )
+    episodes = memory.get("episodes") or []
+    r_num = len(episodes) + 1
+    r_label = round_label or f"R{r_num}"
+    today = dt.datetime.now(TZ).strftime("%Y%m%d")
+    issue_id = f"{today}-{r_label.lower()}-{secrets.token_hex(2)}"
+
+    # Collect previously cited URLs so connectors prioritize fresh evidence
+    exclude_urls: set[str] = set()
+    for ep in episodes[-3:]:
+        exclude_urls.update(ep.get("cited_urls") or [])
+
+    text_facts, metric_facts, conn_statuses = collect_all(profile, exclude_urls=exclude_urls)
+
+    adjustment_banner = str(memory.get("pending_adjustment_banner") or "").strip()
+    brief = synthesize_brief(
+        profile,
+        episodes,
+        text_facts,
+        metric_facts,
+        conn_statuses,
+        issue_id=issue_id,
+        round_label=r_label,
+        window_label=effective_window,
+        adjustment_banner=adjustment_banner,
+    )
+
+    # Render back-layer read-only evidence page and publish
+    evidence_html = render_evidence_html(brief)
+    out_dir = pdir / "issues" / issue_id
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "evidence.html").write_text(evidence_html, encoding="utf-8")
+
+    if publish_web and (profile.get("delivery") or {}).get("publish_readonly_web", True):
+        token = f"{project_id}-{today}-{secrets.token_urlsafe(8)}"
+        url, tok = publish_evidence_page(evidence_html, token=token)
+        brief.evidence_url = url
+        brief.evidence_token = tok
+
+    # Render front-layer email (referencing live HTTPS read-only URL)
+    email_html = render_email_html(brief, internal_mode=True)
+    email_text = render_email_text(brief)
+    (out_dir / "email.html").write_text(email_html, encoding="utf-8")
+    (out_dir / "brief.json").write_text(
+        json.dumps(brief.to_dict(), ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    # Backend ops/run telemetry kept strictly separate from reader-facing HTML
+    run_log = {
+        "issue_id": issue_id,
+        "round_label": r_label,
+        "generated_at": brief.generated_at,
+        "profile_rev": brief.profile_rev,
+        "connector_statuses": [c.to_dict() for c in brief.connector_statuses],
+        "llm_meta": brief.llm_meta,
+        "active_guidelines": brief.active_guidelines,
+        "poll_summary": poll_summary,
+    }
+    (out_dir / "run_log.json").write_text(
+        json.dumps(run_log, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    recipient = str(delivery_cfg.get("recipient") or "mika.wang@yggbi.com")
+    cc = [str(e).strip() for e in (delivery_cfg.get("cc") or []) if str(e).strip()]
+    prefix = str(delivery_cfg.get("subject_prefix") or f"{brief.display_name} · 市场与策略简报")
+    raw_hl = brief.findings[0].headline if brief.findings else "本期核心观察"
+    headline_hint = raw_hl if len(raw_hl) <= 34 else (raw_hl[:33] + "…")
+    subject = f"{prefix}｜{headline_hint}"
+
+    msg_id = send_brief_email(
+        recipient=recipient,
+        subject=subject,
+        plain_body=email_text,
+        html_body=email_html,
+        cc=cc,
+        sender_label=f"YGGBi Strategy · {brief.display_name}",
+        dry_run=not send_email,
+    )
+
+    ep = record_episode(pdir, brief, message_id=msg_id, subject=subject)
+    return {
+        "issue_id": issue_id,
+        "round_label": r_label,
+        "profile_rev": brief.profile_rev,
+        "subject": subject,
+        "recipient": recipient,
+        "cc": cc,
+        "email_sent": send_email,
+        "message_id": msg_id,
+        "evidence_url": brief.evidence_url,
+        "local_dir": str(out_dir),
+        "findings_count": len(brief.findings),
+        "finding_headlines": [f.headline for f in brief.findings],
+        "facts_collected": len(brief.text_facts),
+        "metrics_collected": len(brief.metric_facts),
+        "connector_statuses": [c.to_dict() for c in brief.connector_statuses],
+        "llm_meta": brief.llm_meta,
+        "adjustment_banner": adjustment_banner,
+        "poll_summary": poll_summary,
+        "episode": ep.to_dict(),
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="InsightBot Adaptive Briefing Engine CLI")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_run = sub.add_parser("run", help="Run one full briefing round")
+    p_run.add_argument("--project", required=True)
+    p_run.add_argument("--round-label", default=None)
+    p_run.add_argument("--window", default=None)
+    p_run.add_argument("--dry-run", action="store_true", help="Skip SMTP email send")
+    p_run.add_argument("--no-publish", action="store_true", help="Skip static HTML SSH publish")
+    p_run.add_argument("--no-poll", action="store_true", help="Skip IMAP reply poll before run")
+
+    p_poll = sub.add_parser("poll-feedback", help="Poll IMAP inbox for email replies")
+    p_poll.add_argument("--project", required=True)
+
+    p_fb = sub.add_parser("apply-feedback", help="Feed a reply text directly into the feedback reconciler")
+    p_fb.add_argument("--project", required=True)
+    p_fb.add_argument("--sender", required=True)
+    p_fb.add_argument("--text", required=True)
+    p_fb.add_argument("--channel", default="email_reply_test")
+
+    args = parser.parse_args(argv)
+    if args.cmd == "run":
+        res = run_issue(
+            args.project,
+            round_label=args.round_label,
+            window_label=args.window,
+            send_email=not args.dry_run,
+            publish_web=not args.no_publish,
+            poll_replies_first=not args.no_poll,
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+    if args.cmd == "poll-feedback":
+        res = poll_imap_replies(project_dir(args.project))
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+    if args.cmd == "apply-feedback":
+        res = process_feedback(
+            project_dir(args.project),
+            sender_email=args.sender,
+            feedback_text=args.text,
+            source_channel=args.channel,
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

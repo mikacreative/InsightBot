@@ -11,15 +11,16 @@ This project is Mika's marketing intelligence bot. Default communication with th
 - Do not treat "commit this round", "push it", "next round", or "continue" as authorization to merge or deploy. Those authorize work on the branch, not on `main`.
 - Authorized without asking: committing and pushing on a feature branch, opening a pull request, running local verification.
 - Not authorized by default: merging to `main`, deploying, running the deploy workflow by hand, changing workflows or repository/environment settings.
-- Development lines stay on their own branch. Signal Desk work lives on `codex/signal-desk`; it is not shipped until Mika says to ship.
+- Development lines stay on their own branch (`feat/adaptive-brief-mvp` for the unified Adaptive Brief engine; legacy `codex/signal-desk` for older Signal Desk work). Nothing is shipped until Mika explicitly authorizes a merge.
 - When Mika does ask to ship, say what the merge will deploy (which commit, which branch, what reaches production) before doing it.
 - If a merge to `main` was already made without authorization, report it and offer to revert; do not keep going.
 
-Rationale on record: on 2026-10-12 five PRs (`#15`–`#19`) were merged into `main` without authorization, each one deploying production, after this branch had sat untouched since 2026-07-20. The Signal Desk line has no runtime relationship to the production app — the production entry points (`scripts/app.py`, `insightbot/cli.py`) never import `signal_desk` — but "no runtime impact" is not the same as "authorized".
+Rationale on record: on 2026-10-12 five PRs (`#15`–`#19`) were merged into `main` without authorization, each deploying production. Neither `signal_desk` nor `insightbot/adaptive_brief` is imported by production entry points (`scripts/app.py`, `insightbot/cli.py`), but "no runtime impact" is never equivalent to authorization.
 
 ## Current Production Shape
 
-- Local repo: `/Users/mikawang/Documents/GitHub/InsightBot`
+- Local main repo: `/Users/mikawang/Projects/InsightBot` (`main`)
+- Local feature worktree: `/Users/mikawang/Projects/InsightBot-signal-desk` (`feat/adaptive-brief-mvp`)
 - Production host: `ubuntu@111.229.166.6`
 - Production path: `/home/ubuntu/marketing_bot`
 - Production branch: `main`
@@ -84,49 +85,18 @@ systemctl is-active insightbot-scheduler.service
 curl -I -s http://127.0.0.1:8501 | head -n 5
 ```
 
-## Frontend Incident: 2026-05-19
+## Frontend & Channel Guardrails
 
-### What Happened
+- **Streamlit state scope (`scripts/app.py`)**: define cross-section display variables (e.g. `active_task_name`) immediately after task selection/state loading, before any conditional tab branch uses them. Test the exact affected workflow (such as `验证与调试 -> 立即刷新健康度 -> No Push Diagnosis`) on port `8502`, not just page load.
+- **WeCom UTF-8 byte budget**: budget WeCom Markdown chunks strictly by `len(content.encode("utf-8"))` (not `len(content)`), reserving bytes for continuation hints such as `(2/2)`. Keep byte-size assertions (`<= WECOM_SOFT_LIMIT_BYTES`) in tests. When a push clips mid-sentence, inspect sent payload byte sizes before blaming the editorial pipeline.
 
-The production Streamlit console failed when running RSS health checks:
+## Adaptive Brief Engine Boundaries (`feat/adaptive-brief-mvp`)
 
-```text
-UnboundLocalError: cannot access local variable 'active_task_name' where it is not associated with a value
-```
+Architecture, 11 pluggable connectors, and CLI reference live in `docs/adaptive_brief.md`. Hard rules for agents:
 
-The code referenced `active_task_name` in the No Push Diagnosis block before assigning it later in the same tab body. It only surfaced on the RSS health path because that branch executed the diagnosis block before the later assignment.
-
-### How To Avoid It
-
-- In `scripts/app.py`, define cross-section display variables immediately after task selection/state loading, before any conditional tab branches use them.
-- Do not introduce variables inside a lower UI block if an earlier conditional block may also need them.
-- For Streamlit tabs, test the exact affected workflow, not just page load. For this incident, page load was not enough; the path was `验证与调试 -> 立即刷新健康度 -> No Push Diagnosis`.
-- After frontend changes, run at least:
-
-```bash
-PYTHONPATH=. streamlit run scripts/app.py --server.headless true --server.port 8502
-```
-
-Then use browser automation or the in-app browser to check the relevant tab and button path.
-
-## Channel Delivery Incident: 2026-05-19
-
-### What Happened
-
-The WeCom production push still showed clipped content after channel-aware rendering was added. The task configuration was not the primary cause. The real issue was that `wecom` chunking used Python character length, while Chinese Markdown delivery is constrained closer to UTF-8 byte size. A message that looked safe by character count could exceed the WeCom payload budget and get truncated by the channel.
-
-### How To Avoid It
-
-- For WeCom Markdown, budget chunks by `len(content.encode("utf-8"))`, not `len(content)`.
-- Reserve bytes for continuation hints such as `(2/2)` before packing chunks.
-- Keep tests that assert byte size, not only character count:
-
-```python
-assert len(message.content.encode("utf-8")) <= WECOM_SOFT_LIMIT_BYTES
-```
-
-- When validating a real Chinese brief, inspect both character length and byte length. A 1,700 character Chinese brief can already be around 3,600 bytes before headers.
-- If a production push is clipped mid-sentence, check delivery rendering first, then task config. Do not assume the pipeline generated a broken final brief until the sent payload sizes are known.
+- **Zero reader-facing ops leakage**: rendered HTML emails and hosted read-only evidence pages (`https://mika.wang/<private-path>/briefs/*.html`) must never expose API cost estimates, connector error tables, internal `guidelines` breakdowns, `MVP`/round labels (`R4`), `profile_rev` strings, or verbatim raw search dumps. Keep ops telemetry strictly in local `run_log.json`.
+- **Three-tier feedback authority**: only `trusted_editors` replies mutate `profile.yaml` (with `profile_rev` snapshot); `team_members` replies queue into `team_suggestions` (never auto-mutating Profile); external senders quarantine into `pending_feedback` without auto-reply.
+- **Client & credential isolation**: project runtime state (`~/.local/state/insightbot-adaptive/`) and vendor keys (`~/.config/automationhub/vendors.env`, `vendor-accounts.txt`, `status-push.env`, `dmxapi.env`) are local-only `chmod 600` and never enter Git. Never leak unannounced client budgets, quotes, SOWs, or internal shortlists into external search queries or hosted static pages.
 
 ## Editorial AI Output Contract
 
@@ -170,49 +140,25 @@ C002 | DROP | - | - | reason
 - `📢 政策导向` should keep rules that affect enterprises, brands, advertising, public relations, consumer rights, data security, AI tools, platform operations, city/commercial space, or brand reputation.
 - `💡 营销行业` should reject pure tech expo, robotics, hard AI infrastructure, and broad governance items unless there is an explicit marketing, brand, consumer, ecommerce, content, campaign, or platform angle.
 
-## Known Source Health Issues
-
-The latest production dry-runs on 2026-05-29 still showed source-layer warnings that are independent from editorial filtering:
-
-- `https://madbrief.com/feed` fails SSL verification because of a self-signed certificate.
-- Some local aggregation endpoints under `http://localhost:1200`, including `mittrchina/index` and `gov/zhengce/zuixin`, may timeout or return `503`.
-
-Do not treat these warnings as editorial pipeline failures. Track them separately as source-health work.
-
 ## Local Verification Commands
 
-Focused tests for channel delivery and task runner:
+Adaptive Brief unit tests & compile check (`feat/adaptive-brief-mvp`):
+
+```bash
+env -u PYTHONPATH PYTHONPATH=. .venv-signal-desk/bin/python -m pytest -q tests/test_adaptive_brief.py -p no:cacheprovider
+env -u PYTHONPATH PYTHONPATH=. .venv-signal-desk/bin/python -m compileall -q insightbot/adaptive_brief
+```
+
+Production channel delivery, task runner, and compile checks:
 
 ```bash
 pytest -q tests/test_channel_rendering.py tests/test_channels.py tests/test_task_runner.py
-```
-
-Compile check after touching app or core modules:
-
-```bash
 python -m compileall insightbot scripts
-```
-
-Local console:
-
-```bash
 PYTHONPATH=. streamlit run scripts/app.py --server.headless true --server.port 8502
-```
-
-Local dry run:
-
-```bash
 python -m insightbot.cli --task Daily_brief --dry-run
 ```
 
-Production dry run currently uses the production task id:
-
-```bash
-cd /home/ubuntu/marketing_bot
-./.venv/bin/python -m insightbot.cli --task Daily_brief --dry-run
-```
-
-Both local and production currently use task id `Daily_brief`. If a task id changes, verify it from `tasks.json` before running CLI commands.
+Verify active task IDs from `tasks.json` before running production CLI commands (currently `Daily_brief` on both local and `/home/ubuntu/marketing_bot`). Track RSS/source-layer timeouts or SSL errors separately from editorial pipeline failures.
 
 ## Git Hygiene
 

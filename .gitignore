@@ -22,6 +22,8 @@ channels.json
 # Python
 venv/
 .venv/
+.venv-*/
+.cache/
 __pycache__/
 *.py[cod]
 .pytest_cache/

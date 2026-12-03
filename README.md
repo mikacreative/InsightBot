@@ -27,13 +27,8 @@
 | `insightbot/migrate.py` | v1 → v2 自动迁移 |
 | `insightbot/editorial_pipeline.py` | Editorial Pipeline（默认主流程） |
 | `insightbot/smart_brief_runner.py` | 经典简报流程 |
+| `insightbot/adaptive_brief/` | 统一自适应情报简报引擎（实验分支 `feat/adaptive-brief-mvp`，双层交付 + 11 个可插拔取数插件 + 回邮轻自学习，详见 [`docs/adaptive_brief.md`](./docs/adaptive_brief.md)） |
 | `scripts/app.py` | Streamlit 管理台（当前为 7 个主标签页） |
-
-- **多任务多频道**：每个任务独立配置 feeds、pipeline、channels、schedule
-- **Channels 抽象**：企业微信凭证单独存储在 `channels.json`
-- **内置调度器**：无需外部 cron，直接守护 `python -m insightbot` 即可
-- **调试控制台**：Dry Run 在面板内展示完整简报预览 + 中间结果，零频道发送
-- **自动迁移**：首次启动会自动从旧版单任务配置生成 `channels.json` + `tasks.json`
 
 ### 当前发送策略
 
@@ -223,6 +218,7 @@ python -m insightbot --webhook
 
 ### 文档
 
+- [Adaptive Brief 自适应情报引擎文档](./docs/adaptive_brief.md)
 - [Runtime Config Inventory](./docs/runtime_config_inventory.md)
 - [Editorial Pipeline 设计文档](./docs/editorial_pipeline_design.md)
 - [Search 集成设计文档](./docs/search_integration_design.md)
