@@ -18,10 +18,7 @@ from .models import (
     now_cst_iso,
 )
 
-_HUB = Path.home() / "AutomationHub"
-if str(_HUB) not in sys.path:
-    sys.path.insert(0, str(_HUB))
-from lib import llm as dmx_llm  # noqa: E402
+from . import _llm as dmx_llm
 
 
 SYNTHESIS_SCHEMA: dict[str, Any] = {

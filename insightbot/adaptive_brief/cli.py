@@ -10,6 +10,7 @@ import secrets
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from .adhoc import DEFAULT_ADHOC_CONNECTORS, list_connectors_status, run_adhoc
 from .connectors import collect_all
 from .delivery import poll_imap_replies, process_feedback, publish_evidence_page, record_episode, send_brief_email
 from .models import load_memory, load_profile, project_dir
@@ -170,6 +171,40 @@ def main(argv: list[str] | None = None) -> int:
     p_fb.add_argument("--text", required=True)
     p_fb.add_argument("--channel", default="email_reply_test")
 
+    sub.add_parser("connectors", help="List pluggable connectors and local credential readiness")
+
+    p_adhoc = sub.add_parser("adhoc", help="Run a lightweight one-off multi-platform collection (and optional brief)")
+    p_adhoc.add_argument("--topic", required=True, help="Analysis subject or brand topic")
+    p_adhoc.add_argument(
+        "--keywords",
+        action="append",
+        default=[],
+        help="Search keywords (repeatable or comma-separated; defaults to --topic)",
+    )
+    p_adhoc.add_argument(
+        "--queries",
+        action="append",
+        default=[],
+        help="Optional web_search queries (repeatable or comma-separated; defaults to --keywords)",
+    )
+    p_adhoc.add_argument(
+        "--connectors",
+        action="append",
+        default=[],
+        help=f"Comma-separated connectors (default: {','.join(DEFAULT_ADHOC_CONNECTORS)})",
+    )
+    p_adhoc.add_argument("--rss-feeds", action="append", default=[], help="RSS/Atom feed URLs when rss connector is enabled")
+    p_adhoc.add_argument("--tikhub-platform", default="xiaohongshu", help="TikHub platform: xiaohongshu or douyin")
+    p_adhoc.add_argument("--question", action="append", default=[], help="Optional guiding question for --synthesize")
+    p_adhoc.add_argument("--window", default="近 30 天公开网页与社媒", help="Observation window label")
+    p_adhoc.add_argument("--max-calls", type=int, default=2, help="Max search calls per connector (default: 2)")
+    p_adhoc.add_argument(
+        "--synthesize",
+        action="store_true",
+        help="Also run LLM synthesis to render brief.md & local evidence.html (default: collect evidence only)",
+    )
+    p_adhoc.add_argument("--out-dir", default=None, help="Output directory (default: ./adhoc-runs/<timestamp>-<slug>)")
+
     args = parser.parse_args(argv)
     if args.cmd == "run":
         res = run_issue(
@@ -192,6 +227,25 @@ def main(argv: list[str] | None = None) -> int:
             sender_email=args.sender,
             feedback_text=args.text,
             source_channel=args.channel,
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+    if args.cmd == "connectors":
+        print(json.dumps({"connectors": list_connectors_status()}, ensure_ascii=False, indent=2))
+        return 0
+    if args.cmd == "adhoc":
+        res = run_adhoc(
+            args.topic,
+            keywords=args.keywords or None,
+            web_queries=args.queries or None,
+            connectors=args.connectors or None,
+            rss_feeds=args.rss_feeds or None,
+            tikhub_platform=args.tikhub_platform,
+            questions=args.question or None,
+            window_label=args.window,
+            max_calls=args.max_calls,
+            synthesize=args.synthesize,
+            out_dir=Path(args.out_dir) if args.out_dir else None,
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0

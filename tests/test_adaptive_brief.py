@@ -316,3 +316,177 @@ def test_send_brief_email_sets_deduped_cc_header():
     assert msg["To"] == "owner@example.com"
     assert msg["Cc"] == "member1@example.com, member2@example.com, member3@example.com"
     assert msg["Subject"].startswith("【测试】Demo Brand")
+
+
+def test_adhoc_collect_only_writes_clean_evidence_and_isolates_ops(tmp_path: Path):
+    from insightbot.adaptive_brief import adhoc
+
+    sample_facts = [
+        models.TextFact(
+            fact_id="F001",
+            connector="justone_xhs",
+            source_name="小红书 · Tester",
+            title="春季新品开箱体验",
+            content="真实上手体验：包装升级，质感不错",
+            content_level="full_body",
+            url="https://www.xiaohongshu.com/explore/note1",
+            published_at="2026-12-01",
+            query="春季新品",
+            metrics={"likes": 120, "comments": 15},
+            comments=[{"author": "UserB", "content": "颜色很正", "likes": 8}],
+        )
+    ]
+    sample_metrics = [
+        models.MetricFact(
+            metric_id="M001",
+            connector="justone_xhs",
+            title="小红书关键词声量",
+            window="近 30 天",
+            methodology="Deterministic stats",
+            columns=["关键词", "首屏样本数"],
+            rows=[{"关键词": "春季新品", "首屏样本数": 20}],
+        )
+    ]
+    sample_statuses = [
+        models.ConnectorStatus("justone_xhs", "ok", facts_count=1, metrics_count=1, api_calls=3, est_cost_rmb=0.45),
+        models.ConnectorStatus("web_search", "failed", note="INTERNAL_TIMEOUT_DEBUG"),
+    ]
+
+    out_dir = tmp_path / "run1"
+    with patch.object(adhoc, "collect_all", return_value=(sample_facts, sample_metrics, sample_statuses)):
+        res = adhoc.run_adhoc(
+            "品牌春季新品",
+            keywords=["春季新品", "品牌快闪"],
+            connectors=["web_search,justone_xhs"],
+            out_dir=out_dir,
+        )
+
+    assert res["facts_collected"] == 1
+    assert res["metrics_collected"] == 1
+    assert res["synthesized"] is False
+    assert (out_dir / "facts.json").is_file()
+    assert (out_dir / "evidence.md").is_file()
+    assert (out_dir / "run_log.json").is_file()
+    assert not (out_dir / "brief.json").exists()
+
+    ev_md = (out_dir / "evidence.md").read_text(encoding="utf-8")
+    assert "品牌春季新品" in ev_md
+    assert "小红书关键词声量" in ev_md
+    assert "颜色很正" in ev_md
+    # Ops cost & raw connector errors stay in run_log.json only
+    assert "0.45" not in ev_md
+    assert "INTERNAL_TIMEOUT_DEBUG" not in ev_md
+
+    run_log = (out_dir / "run_log.json").read_text(encoding="utf-8")
+    assert "0.45" in run_log
+    assert "INTERNAL_TIMEOUT_DEBUG" in run_log
+
+
+def test_adhoc_cli_with_synthesize_and_connectors_listing(tmp_path: Path, capsys):
+    import json
+    from insightbot.adaptive_brief import adhoc, cli
+
+    assert cli.main(["connectors"]) == 0
+    listed = json.loads(capsys.readouterr().out)
+    names = {c["connector"] for c in listed["connectors"]}
+    assert {"web_search", "justone_xhs", "tikhub_social", "rnote_xhs", "jzl_wechat"}.issubset(names)
+
+    sample_facts = [
+        models.TextFact(
+            fact_id="F001",
+            connector="web_search",
+            source_name="News",
+            title="Brand update",
+            content="Verified public details",
+            content_level="web_article",
+            url="https://example.com/u1",
+            published_at="2026-12-01",
+            query="Brand",
+        )
+    ]
+    sample_statuses = [models.ConnectorStatus("web_search", "ok", facts_count=1, api_calls=1, est_cost_rmb=0.005)]
+    fake_llm_out = {
+        "scope_line": "单次公开网页观察",
+        "executive_summary": "简洁总判断",
+        "delta_vs_previous": "首次单次分析",
+        "findings": [
+            {
+                "source_subject": "Brand 公开动态",
+                "headline": "关键变化标题",
+                "claim_type": "signal",
+                "what_happened": ["事实一", "事实二"],
+                "highlight_mechanism": "机制说明",
+                "brand_relevance": "影响说明",
+                "boundary": "单源样本",
+                "discussion_question": "下一步看什么？",
+                "fact_ids": ["F001"],
+                "source_takeaways": [{"fact_id": "F001", "one_liner": "核心事实摘要"}],
+                "visual": {
+                    "kind": "timeline_steps",
+                    "title": "节点",
+                    "subtitle": "",
+                    "unit": "",
+                    "bars": [],
+                    "columns": [],
+                    "rows": [],
+                    "steps": [{"stage": "12月", "label": "发布", "detail": "公开上线"}],
+                },
+                "delta_note": "",
+            }
+        ],
+    }
+
+    out_dir = tmp_path / "synth_run"
+    with (
+        patch.object(adhoc, "collect_all", return_value=(sample_facts, [], sample_statuses)),
+        patch.object(synthesizer.dmx_llm, "call_json", return_value=(fake_llm_out, {"cost": "¥0.01"})),
+    ):
+        rc = cli.main([
+            "adhoc",
+            "--topic",
+            "Brand",
+            "--connectors",
+            "web_search",
+            "--synthesize",
+            "--out-dir",
+            str(out_dir),
+        ])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["synthesized"] is True
+    assert payload["finding_headlines"] == ["关键变化标题"]
+    assert (out_dir / "brief.json").is_file()
+    assert (out_dir / "brief.md").is_file()
+    assert (out_dir / "evidence.html").is_file()
+
+
+def test_standalone_llm_fallback_without_automationhub():
+    import json
+    from insightbot.adaptive_brief import _llm
+
+    class _FakeResp:
+        def __init__(self, body: dict):
+            self._raw = json.dumps(body).encode("utf-8")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return self._raw
+
+    fake_api_resp = {
+        "model": "deepseek-v4.1-flash-1017",
+        "choices": [{"finish_reason": "stop", "message": {"content": '{"ok": true}'}}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "cost": "0.001"},
+    }
+    with (
+        patch.object(_llm, "_load_hub_llm", return_value=None),
+        patch.object(_llm, "_load_api_key", return_value="dummy-key"),
+        patch.object(_llm.urllib.request, "urlopen", return_value=_FakeResp(fake_api_resp)),
+    ):
+        parsed, meta = _llm.call_json("hi", {"type": "object"})
+    assert parsed == {"ok": True}
+    assert meta["backend"] == "standalone_dmx"

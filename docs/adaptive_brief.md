@@ -14,11 +14,12 @@
 | `insightbot/adaptive_brief/synthesizer.py` | 基于 DMXAPI 结构化 JSON 输出的观点综合、去重增量（Episodic Delta）与硬证据绑定（丢弃无有效 `fact_id` 支撑的结论） |
 | `insightbot/adaptive_brief/renderer.py` | 前端邮件 HTML/纯文本与后端只读事实页（图表、证据抽屉、CSV 导出）渲染；严格隔离运维日志、成本与内部规则 |
 | `insightbot/adaptive_brief/delivery.py` | 腾讯云静态私密路径发布（`https://mika.wang/.../briefs/<token>.html`）、SMTP SSL 邮件发送（支持 `To` + 去重 `Cc`）、IMAP 回复轮询与三层权限规则协调器 |
-| `insightbot/adaptive_brief/cli.py` | 命令行入口：`run`、`poll-feedback`、`apply-feedback` |
+| `insightbot/adaptive_brief/adhoc.py` | 轻量单次分析入口（不依赖项目 `profile.yaml` 与 `AutomationHub`），输出 `facts.json` + `evidence.md`（可选 `--synthesize` 输出本地 `brief.md`/`evidence.html`） |
+| `insightbot/adaptive_brief/cli.py` | 命令行入口：`run`、`adhoc`、`connectors`、`poll-feedback`、`apply-feedback` |
 
 ## 可插拔取数插件与凭据
 
-统一读取环境变量或本机 `chmod 600` 文件 `~/.config/automationhub/vendors.env`（不入 Git）：
+统一读取环境变量或本机 `chmod 600` 文件 `~/.config/automationhub/vendors.env`（不入 Git；支持把 `DMXAPI_KEY`、`JUSTONEAPI_TOKEN`、`TIKHUB_API_KEY`、`RNOTE_API_KEY`、`JZL_API_KEY` 全部汇总在同一个 `vendors.env` 中，方便跨机使用）：
 
 | 插件名 | 覆盖范围 | 鉴权来源 | 缺 Key / 异常行为 |
 |---|---|---|---|
@@ -63,6 +64,21 @@ env -u PYTHONPATH PYTHONPATH=. /Users/mikawang/AutomationHub/.venv/bin/python -m
 
 # 仅轮询邮件回复
 env -u PYTHONPATH PYTHONPATH=. /Users/mikawang/AutomationHub/.venv/bin/python -m insightbot.adaptive_brief poll-feedback --project sunlife
+
+# 查看当前机器可用连接器与凭据就绪状态（不打印密钥明文）
+env -u PYTHONPATH PYTHONPATH=. python3 -m insightbot.adaptive_brief connectors
+
+# 单次分析：默认仅拉取多平台证据包（facts.json + evidence.md，不建项目、不发邮件）
+env -u PYTHONPATH PYTHONPATH=. python3 -m insightbot.adaptive_brief adhoc \
+  --topic "主题名称" \
+  --keywords "关键词1,关键词2" \
+  --connectors "web_search,justone_xhs,justone_douyin,justone_wechat"
+
+# 单次分析 + 可选综合（额外输出本地 brief.md 与 evidence.html）
+env -u PYTHONPATH PYTHONPATH=. python3 -m insightbot.adaptive_brief adhoc \
+  --topic "主题名称" \
+  --keywords "关键词1,关键词2" \
+  --synthesize
 ```
 
 ## 当前定时试跑入口

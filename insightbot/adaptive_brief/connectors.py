@@ -15,7 +15,7 @@ import urllib.parse
 import urllib.request
 from zoneinfo import ZoneInfo
 
-from .connectors_ext import EXTENDED_CONNECTORS
+from .connectors_ext import EXTENDED_CONNECTORS, load_vendor_key
 from .models import ConnectorStatus, MetricFact, TextFact
 
 TZ = ZoneInfo("Asia/Shanghai")
@@ -33,6 +33,7 @@ def _load_dmx_key() -> str:
         return key
     for path in (
         Path.home() / ".config/automationhub/dmxapi.env",
+        Path.home() / ".config/automationhub/vendors.env",
         Path.home() / "Library/Application Support/RecordingAutoProcessor/runtime/secrets.env",
     ):
         if not path.is_file():
@@ -63,7 +64,7 @@ def _dmx_post(url: str, body: dict[str, Any], api_key: str, timeout: int = 45) -
 
 
 def _load_justone_token() -> str:
-    env_tok = os.environ.get("JUSTONEAPI_TOKEN", "").strip()
+    env_tok = load_vendor_key("JUSTONEAPI_TOKEN")
     if env_tok:
         return env_tok
     mcp_path = Path.home() / ".workbuddy/mcp.json"

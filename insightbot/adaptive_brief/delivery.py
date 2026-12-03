@@ -32,10 +32,7 @@ from .models import (
     save_profile,
 )
 
-_HUB = Path.home() / "AutomationHub"
-if str(_HUB) not in sys.path:
-    sys.path.insert(0, str(_HUB))
-from lib import llm as dmx_llm  # noqa: E402
+from . import _llm as dmx_llm
 
 STATUS_PUSH_ENV = Path.home() / ".config/automationhub/status-push.env"
 MAILER_ENV = Path.home() / ".config/automationhub/mailer.env"

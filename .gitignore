@@ -37,6 +37,7 @@ log.txt
 logs/
 logs_local/
 dry_run_report*.md
+adhoc-runs/
 
 # Databases / local data
 data/*.db

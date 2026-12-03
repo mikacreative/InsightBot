@@ -9,7 +9,10 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-import yaml
+try:
+    import yaml
+except ImportError:  # pragma: no cover - optional for ad-hoc mode without YAML profiles
+    yaml = None  # type: ignore[assignment]
 
 TZ = ZoneInfo("Asia/Shanghai")
 DEFAULT_STATE_ROOT = Path.home() / ".local/state/insightbot-adaptive/projects"
@@ -212,11 +215,17 @@ def project_dir(project_id: str, root: Path | None = None) -> Path:
     return base / project_id
 
 
+def _require_yaml():
+    if yaml is None:
+        raise RuntimeError("PyYAML is required for YAML profile I/O (pip install pyyaml)")
+    return yaml
+
+
 def load_profile(pdir: Path) -> dict[str, Any]:
     path = pdir / "profile.yaml"
     if not path.is_file():
         raise FileNotFoundError(f"Profile not found: {path}")
-    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    data = _require_yaml().safe_load(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError(f"Invalid profile YAML: {path}")
     return data
@@ -227,7 +236,7 @@ def save_profile(pdir: Path, profile: dict[str, Any], *, snapshot: bool = True) 
     rev = current_profile_rev(profile)
     profile["profile_rev"] = rev
     profile.pop("version", None)
-    rendered = yaml.safe_dump(profile, allow_unicode=True, sort_keys=False, width=110)
+    rendered = _require_yaml().safe_dump(profile, allow_unicode=True, sort_keys=False, width=110)
     path = pdir / "profile.yaml"
     tmp = path.with_suffix(".yaml.tmp")
     tmp.write_text(rendered, encoding="utf-8")
