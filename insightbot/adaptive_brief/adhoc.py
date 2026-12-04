@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import argparse
 import datetime as dt
 import json
 from pathlib import Path
 import re
 import secrets
+import sys
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -19,11 +21,45 @@ from .synthesizer import synthesize_brief
 TZ = ZoneInfo("Asia/Shanghai")
 
 DEFAULT_ADHOC_CONNECTORS: tuple[str, ...] = (
-    "web_search",
     "justone_xhs",
     "justone_douyin",
     "justone_wechat",
 )
+
+CONNECTOR_ALIASES: dict[str, str] = {
+    "xhs": "justone_xhs",
+    "xiaohongshu": "justone_xhs",
+    "douyin": "justone_douyin",
+    "dy": "justone_douyin",
+    "wechat": "justone_wechat",
+    "wx": "justone_wechat",
+    "bili": "justone_bilibili",
+    "bilibili": "justone_bilibili",
+    "commerce": "justone_commerce",
+    "ecom": "justone_commerce",
+    "jd": "justone_commerce",
+    "taobao": "justone_commerce",
+    "tikhub": "tikhub_social",
+    "rnote": "rnote_xhs",
+    "jzl": "jzl_wechat",
+    "rss": "rss",
+    "web": "web_search",
+    "qiangua": "qiangua",
+}
+
+CONNECTOR_PRIMARY_ALIAS: dict[str, str] = {
+    "justone_xhs": "xhs",
+    "justone_douyin": "douyin",
+    "justone_wechat": "wechat",
+    "justone_bilibili": "bili",
+    "justone_commerce": "commerce",
+    "tikhub_social": "tikhub",
+    "rnote_xhs": "rnote",
+    "jzl_wechat": "jzl",
+    "rss": "rss",
+    "web_search": "web",
+    "qiangua": "qiangua",
+}
 
 CONNECTOR_META: dict[str, dict[str, str]] = {
     "web_search": {"scope": "公开网页检索与正文抽取 (DMXAPI)", "auth": "DMXAPI_KEY"},
@@ -57,6 +93,28 @@ def _parse_multi_values(items: list[str] | None) -> list[str]:
     return out
 
 
+def resolve_connector_names(
+    items: list[str] | None,
+    *,
+    include_web: bool = False,
+) -> list[str]:
+    """Normalize connector names and short aliases (e.g. xhs -> justone_xhs)."""
+    raw_names = _parse_multi_values(items)
+    resolved: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_names:
+        canonical = CONNECTOR_ALIASES.get(raw.lower(), raw)
+        if canonical not in seen:
+            seen.add(canonical)
+            resolved.append(canonical)
+    if not resolved:
+        resolved = list(DEFAULT_ADHOC_CONNECTORS)
+        seen.update(resolved)
+    if include_web and "web_search" not in seen:
+        resolved.append("web_search")
+    return resolved
+
+
 def list_connectors_status() -> list[dict[str, Any]]:
     """Inspect all registered connectors and report credential readiness without exposing secrets."""
     try:
@@ -86,6 +144,7 @@ def list_connectors_status() -> list[dict[str, Any]]:
         ready = bool(auth_ready.get(auth, False))
         rows.append(
             {
+                "alias": CONNECTOR_PRIMARY_ALIAS.get(name, name),
                 "connector": name,
                 "ready": ready,
                 "auth": auth,
@@ -102,10 +161,11 @@ def build_adhoc_profile(
     keywords: list[str] | None = None,
     web_queries: list[str] | None = None,
     connectors: list[str] | None = None,
+    include_web: bool = False,
     rss_feeds: list[str] | None = None,
     tikhub_platform: str = "xiaohongshu",
     questions: list[str] | None = None,
-    window_label: str = "近 30 天公开网页与社媒",
+    window_label: str = "近 30 天公开社媒与平台数据",
     max_calls: int = 2,
 ) -> dict[str, Any]:
     """Construct an ephemeral in-memory profile dict for one-off collection/synthesis."""
@@ -115,7 +175,7 @@ def build_adhoc_profile(
 
     kw_list = _parse_multi_values(keywords) or [topic_clean]
     q_list = _parse_multi_values(web_queries) or list(kw_list)
-    conn_list = _parse_multi_values(connectors) or list(DEFAULT_ADHOC_CONNECTORS)
+    conn_list = resolve_connector_names(connectors, include_web=include_web)
     feed_list = _parse_multi_values(rss_feeds)
     question_list = [str(q).strip() for q in (questions or []) if str(q).strip()]
     cap = max(1, int(max_calls))
@@ -290,10 +350,11 @@ def run_adhoc(
     keywords: list[str] | None = None,
     web_queries: list[str] | None = None,
     connectors: list[str] | None = None,
+    include_web: bool = False,
     rss_feeds: list[str] | None = None,
     tikhub_platform: str = "xiaohongshu",
     questions: list[str] | None = None,
-    window_label: str = "近 30 天公开网页与社媒",
+    window_label: str = "近 30 天公开社媒与平台数据",
     max_calls: int = 2,
     synthesize: bool = False,
     out_dir: Path | None = None,
@@ -304,6 +365,7 @@ def run_adhoc(
         keywords=keywords,
         web_queries=web_queries,
         connectors=connectors,
+        include_web=include_web,
         rss_feeds=rss_feeds,
         tikhub_platform=tikhub_platform,
         questions=questions,
@@ -399,3 +461,85 @@ def run_adhoc(
         "connector_statuses": [c.to_dict() for c in conn_statuses],
         "artifacts": artifacts,
     }
+
+
+def social_fetch_main(argv: list[str] | None = None) -> int:
+    """Standalone CLI entrypoint for `social-fetch` (data connectors only by default; zero DMXAPI)."""
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] in ("status", "connectors"):
+        print(json.dumps({"connectors": list_connectors_status()}, ensure_ascii=False, indent=2))
+        return 0
+
+    parser = argparse.ArgumentParser(
+        prog="social-fetch",
+        description=(
+            "单次多平台社媒/电商取数工具（默认仅调纯数据接口：xhs,douyin,wechat，不消耗 DMXAPI）。\n"
+            "输出 facts.json、evidence.md 与 run_log.json。"
+        ),
+        epilog=(
+            "示例：\n"
+            "  social-fetch status\n"
+            "  social-fetch \"品牌名\" -k \"关键词1,关键词2\"\n"
+            "  social-fetch \"品牌名\" -k \"关键词1\" -p xhs,douyin,commerce,jzl -n 2 -o ./tmp-evidence\n"
+            "可用短名：xhs, douyin, wechat, bili, commerce, tikhub, rnote, jzl, rss, web"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("topic", nargs="?", default=None, help="分析主题或品牌名称（或传 status 查看接口状态）")
+    parser.add_argument("--topic", dest="topic_opt", default=None, help="可选：显式指定主题名称")
+    parser.add_argument("--status", action="store_true", help="查看各连接器凭据就绪状态（零 API 调用）")
+    parser.add_argument(
+        "-k",
+        "--keywords",
+        action="append",
+        default=[],
+        help="检索关键词（可重复或逗号分隔；默认使用主题名）",
+    )
+    parser.add_argument(
+        "-p",
+        "--platforms",
+        "--connectors",
+        dest="connectors",
+        action="append",
+        default=[],
+        help="平台列表，支持短名或连接器全名（默认: xhs,douyin,wechat）",
+    )
+    parser.add_argument("-n", "--max-calls", type=int, default=2, help="单平台最大搜索次数（默认: 2）")
+    parser.add_argument("-o", "--out-dir", default=None, help="输出目录（默认: ./adhoc-runs/<timestamp>-<slug>）")
+    parser.add_argument("--tikhub-platform", default="xiaohongshu", help="TikHub 平台：xiaohongshu 或 douyin")
+    parser.add_argument("--rss-feeds", action="append", default=[], help="RSS/Atom 源 URL（配合 -p rss）")
+    parser.add_argument("--window", default="近 30 天公开社媒与平台数据", help="观察窗口标注")
+    parser.add_argument("--with-web", action="store_true", help="显式追加 DMXAPI web_search（默认关闭）")
+    parser.add_argument("--queries", action="append", default=[], help="web_search 查询词（配合 --with-web 或 -p web）")
+    parser.add_argument(
+        "--synthesize",
+        action="store_true",
+        help="显式开启 DMXAPI LLM 综合并生成 brief.md / evidence.html（默认关闭）",
+    )
+    parser.add_argument("--question", action="append", default=[], help="可选分析问题（配合 --synthesize）")
+
+    args = parser.parse_args(raw_argv)
+    if args.status:
+        print(json.dumps({"connectors": list_connectors_status()}, ensure_ascii=False, indent=2))
+        return 0
+
+    topic = (args.topic_opt or args.topic or "").strip()
+    if not topic:
+        parser.error("请提供分析主题，或运行 `social-fetch status` 查看连接器状态")
+
+    res = run_adhoc(
+        topic,
+        keywords=args.keywords or None,
+        web_queries=args.queries or None,
+        connectors=args.connectors or None,
+        include_web=args.with_web,
+        rss_feeds=args.rss_feeds or None,
+        tikhub_platform=args.tikhub_platform,
+        questions=args.question or None,
+        window_label=args.window,
+        max_calls=args.max_calls,
+        synthesize=args.synthesize,
+        out_dir=Path(args.out_dir) if args.out_dir else None,
+    )
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0

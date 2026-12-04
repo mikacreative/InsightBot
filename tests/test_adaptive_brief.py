@@ -490,3 +490,89 @@ def test_standalone_llm_fallback_without_automationhub():
         parsed, meta = _llm.call_json("hi", {"type": "object"})
     assert parsed == {"ok": True}
     assert meta["backend"] == "standalone_dmx"
+
+
+def test_social_fetch_defaults_skip_dmxapi_and_resolve_aliases(tmp_path: Path, capsys):
+    import json
+    from insightbot.adaptive_brief import adhoc
+
+    # Default connectors exclude web_search (zero DMXAPI by default)
+    default_profile = adhoc.build_adhoc_profile("测试品牌")
+    assert list(default_profile["connectors"].keys()) == [
+        "justone_xhs",
+        "justone_douyin",
+        "justone_wechat",
+    ]
+    assert "web_search" not in default_profile["connectors"]
+
+    # Opt-in --with-web appends web_search
+    with_web = adhoc.build_adhoc_profile("测试品牌", include_web=True)
+    assert list(with_web["connectors"].keys()) == [
+        "justone_xhs",
+        "justone_douyin",
+        "justone_wechat",
+        "web_search",
+    ]
+
+    # Short aliases normalize and deduplicate
+    assert adhoc.resolve_connector_names(["xhs,douyin,commerce,bili,jzl,rnote,tikhub,xhs"]) == [
+        "justone_xhs",
+        "justone_douyin",
+        "justone_commerce",
+        "justone_bilibili",
+        "jzl_wechat",
+        "rnote_xhs",
+        "tikhub_social",
+    ]
+
+    # `social-fetch status` prints alias + connector readiness with zero API calls
+    assert adhoc.social_fetch_main(["status"]) == 0
+    status_payload = json.loads(capsys.readouterr().out)
+    aliases = {row["alias"]: row["connector"] for row in status_payload["connectors"]}
+    assert aliases["xhs"] == "justone_xhs"
+    assert aliases["commerce"] == "justone_commerce"
+
+    # End-to-end `social-fetch` CLI invocation with short flags
+    captured_profiles: list[dict] = []
+
+    def _fake_collect(profile, exclude_urls=None):
+        captured_profiles.append(profile)
+        return (
+            [
+                models.TextFact(
+                    fact_id="F001",
+                    connector="justone_xhs",
+                    source_name="小红书 · Demo",
+                    title="实测笔记",
+                    content="真实反馈内容",
+                    content_level="full_body",
+                    url="https://www.xiaohongshu.com/explore/demo1",
+                    published_at="2026-12-04",
+                    query="关键词1",
+                )
+            ],
+            [],
+            [models.ConnectorStatus("justone_xhs", "ok", facts_count=1, api_calls=1, est_cost_rmb=0.15)],
+        )
+
+    out_dir = tmp_path / "social_fetch_run"
+    with patch.object(adhoc, "collect_all", side_effect=_fake_collect):
+        rc = adhoc.social_fetch_main([
+            "测试品牌",
+            "-k",
+            "关键词1,关键词2",
+            "-p",
+            "xhs,commerce",
+            "-n",
+            "1",
+            "-o",
+            str(out_dir),
+        ])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["synthesized"] is False
+    assert out["facts_collected"] == 1
+    assert list(captured_profiles[0]["connectors"].keys()) == ["justone_xhs", "justone_commerce"]
+    assert (out_dir / "facts.json").is_file()
+    assert (out_dir / "evidence.md").is_file()
+    assert not (out_dir / "brief.json").exists()

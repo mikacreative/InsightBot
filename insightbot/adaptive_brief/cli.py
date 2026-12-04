@@ -191,12 +191,17 @@ def main(argv: list[str] | None = None) -> int:
         "--connectors",
         action="append",
         default=[],
-        help=f"Comma-separated connectors (default: {','.join(DEFAULT_ADHOC_CONNECTORS)})",
+        help=f"Comma-separated connectors or short aliases like xhs,douyin,wechat (default: {','.join(DEFAULT_ADHOC_CONNECTORS)})",
+    )
+    p_adhoc.add_argument(
+        "--with-web",
+        action="store_true",
+        help="Opt-in: also include DMXAPI web_search (off by default)",
     )
     p_adhoc.add_argument("--rss-feeds", action="append", default=[], help="RSS/Atom feed URLs when rss connector is enabled")
     p_adhoc.add_argument("--tikhub-platform", default="xiaohongshu", help="TikHub platform: xiaohongshu or douyin")
     p_adhoc.add_argument("--question", action="append", default=[], help="Optional guiding question for --synthesize")
-    p_adhoc.add_argument("--window", default="近 30 天公开网页与社媒", help="Observation window label")
+    p_adhoc.add_argument("--window", default="近 30 天公开社媒与平台数据", help="Observation window label")
     p_adhoc.add_argument("--max-calls", type=int, default=2, help="Max search calls per connector (default: 2)")
     p_adhoc.add_argument(
         "--synthesize",
@@ -239,6 +244,7 @@ def main(argv: list[str] | None = None) -> int:
             keywords=args.keywords or None,
             web_queries=args.queries or None,
             connectors=args.connectors or None,
+            include_web=args.with_web,
             rss_feeds=args.rss_feeds or None,
             tikhub_platform=args.tikhub_platform,
             questions=args.question or None,

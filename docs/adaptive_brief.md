@@ -14,7 +14,8 @@
 | `insightbot/adaptive_brief/synthesizer.py` | 基于 DMXAPI 结构化 JSON 输出的观点综合、去重增量（Episodic Delta）与硬证据绑定（丢弃无有效 `fact_id` 支撑的结论） |
 | `insightbot/adaptive_brief/renderer.py` | 前端邮件 HTML/纯文本与后端只读事实页（图表、证据抽屉、CSV 导出）渲染；严格隔离运维日志、成本与内部规则 |
 | `insightbot/adaptive_brief/delivery.py` | 腾讯云静态私密路径发布（`https://mika.wang/.../briefs/<token>.html`）、SMTP SSL 邮件发送（支持 `To` + 去重 `Cc`）、IMAP 回复轮询与三层权限规则协调器 |
-| `insightbot/adaptive_brief/adhoc.py` | 轻量单次分析入口（不依赖项目 `profile.yaml` 与 `AutomationHub`），输出 `facts.json` + `evidence.md`（可选 `--synthesize` 输出本地 `brief.md`/`evidence.html`） |
+| `insightbot/adaptive_brief/adhoc.py` | 轻量单次取数入口（不依赖项目 `profile.yaml` 与 `AutomationHub`；默认纯数据接口零 DMXAPI），提供 `social-fetch` 与 `adhoc` 入口，输出 `facts.json` + `evidence.md`（可选 `--with-web` / `--synthesize`） |
+| `scripts/social-fetch` | 可直接执行的单次多平台社媒/电商取数 CLI（支持软链接到 `~/.local/bin/social-fetch` 全局调用） |
 | `insightbot/adaptive_brief/cli.py` | 命令行入口：`run`、`adhoc`、`connectors`、`poll-feedback`、`apply-feedback` |
 
 ## 可插拔取数插件与凭据
@@ -65,20 +66,27 @@ env -u PYTHONPATH PYTHONPATH=. /Users/mikawang/AutomationHub/.venv/bin/python -m
 # 仅轮询邮件回复
 env -u PYTHONPATH PYTHONPATH=. /Users/mikawang/AutomationHub/.venv/bin/python -m insightbot.adaptive_brief poll-feedback --project sunlife
 
-# 查看当前机器可用连接器与凭据就绪状态（不打印密钥明文）
+# 查看当前机器可用连接器与凭据就绪状态（不打印密钥明文、零调用）
+./scripts/social-fetch status
+
+# 可选：软链接到本机 PATH，随时随地直接敲 social-fetch
+ln -sf "$(pwd)/scripts/social-fetch" ~/.local/bin/social-fetch
+
+# 单次纯数据取数：默认 小红书 + 抖音 + 微信（零 DMXAPI，输出 facts.json + evidence.md）
+social-fetch "主题名称" -k "关键词1,关键词2"
+
+# 用平台短名自选来源（支持 xhs / douyin / wechat / bili / commerce / tikhub / rnote / jzl / rss / web）
+social-fetch "主题名称" -k "关键词1,关键词2" -p xhs,douyin,commerce,jzl -n 2 -o ./tmp-evidence
+
+# 仅在显式需要时启用 DMXAPI（--with-web 追加网页检索，--synthesize 额外输出 brief.md 与 evidence.html）
+social-fetch "主题名称" -k "关键词1,关键词2" --with-web --synthesize
+
+# 等价模块入口（向后兼容）
 env -u PYTHONPATH PYTHONPATH=. python3 -m insightbot.adaptive_brief connectors
-
-# 单次分析：默认仅拉取多平台证据包（facts.json + evidence.md，不建项目、不发邮件）
 env -u PYTHONPATH PYTHONPATH=. python3 -m insightbot.adaptive_brief adhoc \
   --topic "主题名称" \
   --keywords "关键词1,关键词2" \
-  --connectors "web_search,justone_xhs,justone_douyin,justone_wechat"
-
-# 单次分析 + 可选综合（额外输出本地 brief.md 与 evidence.html）
-env -u PYTHONPATH PYTHONPATH=. python3 -m insightbot.adaptive_brief adhoc \
-  --topic "主题名称" \
-  --keywords "关键词1,关键词2" \
-  --synthesize
+  --connectors "xhs,douyin,wechat"
 ```
 
 ## 当前定时试跑入口
