@@ -576,3 +576,118 @@ def test_social_fetch_defaults_skip_dmxapi_and_resolve_aliases(tmp_path: Path, c
     assert (out_dir / "facts.json").is_file()
     assert (out_dir / "evidence.md").is_file()
     assert not (out_dir / "brief.json").exists()
+
+
+def test_social_fetch_commerce_split_dry_run_budget_and_filters(capsys):
+    import json
+    from insightbot.adaptive_brief import adhoc, social_fetch
+
+    # `-p jd` only enables JD, `-p taobao` only enables Taobao
+    jd_prof = adhoc.build_adhoc_profile("手机", connectors=["jd"])
+    assert jd_prof["connectors"]["justone_commerce"]["platforms"] == ["jd"]
+    tb_prof = adhoc.build_adhoc_profile("手机", connectors=["taobao"])
+    assert tb_prof["connectors"]["justone_commerce"]["platforms"] == ["taobao"]
+    both_prof = adhoc.build_adhoc_profile("手机", connectors=["commerce"])
+    assert both_prof["connectors"]["justone_commerce"]["platforms"] == ["jd", "taobao"]
+
+    # New domestic + overseas aliases resolve cleanly
+    assert adhoc.resolve_connector_names(["weibo,zhihu,tiktok,youtube,reddit,x,ig"]) == [
+        "justone_weibo",
+        "justone_zhihu",
+        "justone_tiktok",
+        "justone_youtube",
+        "justone_reddit",
+        "justone_twitter",
+        "justone_instagram",
+    ]
+
+    # `--dry-run` returns deterministic cost estimate without invoking collect_all
+    with patch.object(adhoc, "collect_all", side_effect=AssertionError("must not call network on dry-run")):
+        rc = social_fetch.main([
+            "search",
+            "咖啡",
+            "-k",
+            "瑞幸,库迪",
+            "-p",
+            "xhs,jzl",
+            "--no-detail",
+            "--skip-volume",
+            "--dry-run",
+        ])
+    assert rc == 0
+    dry = json.loads(capsys.readouterr().out)
+    assert dry["dry_run"] is True
+    # 2 xhs search (0.30) + 2 jzl search (0.04) = 0.34
+    assert dry["est_max_cost_cny"] == 0.34
+
+    # `--max-budget` aborts before network call when exceeded
+    with patch.object(adhoc, "collect_all", side_effect=AssertionError("must not exceed budget")):
+        try:
+            adhoc.run_adhoc("咖啡", keywords=["瑞幸", "库迪"], connectors=["wechat"], max_budget=0.50)
+            assert False, "expected ValueError on budget exceed"
+        except ValueError as exc:
+            assert "max-budget" in str(exc)
+
+
+def test_social_fetch_toolbox_item_account_raw_catalog_guide(tmp_path: Path, capsys):
+    import json
+    from insightbot.adaptive_brief import social_fetch
+
+    # Guide & offline catalog
+    assert social_fetch.main(["guide"]) == 0
+    guide_out = capsys.readouterr().out
+    assert "social-fetch" in guide_out and "--dry-run" in guide_out and "jzl" in guide_out
+
+    assert social_fetch.main(["catalog", "--vendor", "jzl"]) == 0
+    cat_out = json.loads(capsys.readouterr().out)
+    assert cat_out["count"] >= 4
+    assert all(r["vendor"] == "jzl" for r in cat_out["endpoints"])
+
+    # URL auto-detection
+    assert social_fetch.detect_item_target("https://www.xiaohongshu.com/explore/697c0eee000000000a03c308") == (
+        "xhs",
+        "697c0eee000000000a03c308",
+    )
+    assert social_fetch.detect_item_target("https://www.douyin.com/video/7428906452091145483") == (
+        "douyin",
+        "7428906452091145483",
+    )
+    assert social_fetch.detect_item_target("https://www.bilibili.com/video/BV1xx411c7mD") == ("bili", "BV1xx411c7mD")
+    assert social_fetch.detect_item_target("https://www.youtube.com/watch?v=dQw4w9WgXcQ") == ("youtube", "dQw4w9WgXcQ")
+
+    # `item` dry-run & mocked live execution
+    assert social_fetch.main(["item", "https://www.xiaohongshu.com/explore/697c0eee000000000a03c308", "--dry-run"]) == 0
+    item_dry = json.loads(capsys.readouterr().out)
+    assert item_dry["dry_run"] is True and item_dry["est_max_cost_cny"] == 0.3
+
+    item_dir = tmp_path / "item_out"
+    fake_detail = {"code": 0, "data": [{"note_list": [{"title": "测评全文", "desc": "完整正文内容", "liked_count": 88}]}]}
+    fake_cmts = {"code": 0, "data": {"comments": [{"content": "很实用", "like_count": 5, "user": {"nickname": "小王"}}]}}
+    with patch.object(social_fetch, "call_vendor_raw", side_effect=[(fake_detail, 0.15), (fake_cmts, 0.15)]):
+        rc = social_fetch.main(["item", "https://www.xiaohongshu.com/explore/697c0eee000000000a03c308", "-o", str(item_dir)])
+    assert rc == 0
+    item_res = json.loads(capsys.readouterr().out)
+    assert item_res["facts_collected"] == 1
+    assert "完整正文内容" in (item_dir / "evidence.md").read_text(encoding="utf-8")
+    assert "很实用" in (item_dir / "evidence.md").read_text(encoding="utf-8")
+
+    # `account` mocked live execution
+    acct_dir = tmp_path / "acct_out"
+    fake_prof = {"code": 0, "data": {"nickname": "Demo官方", "fans": 12000}}
+    fake_posts = {"code": 0, "data": {"notes": [{"title": "官号首条", "desc": "新品发布"}]}}
+    with patch.object(social_fetch, "call_vendor_raw", side_effect=[(fake_prof, 0.15), (fake_posts, 0.15)]):
+        rc = social_fetch.main(["account", "uid123", "-p", "xhs", "-o", str(acct_dir)])
+    assert rc == 0
+    acct_res = json.loads(capsys.readouterr().out)
+    assert acct_res["facts_collected"] == 2
+    assert (acct_dir / "evidence.md").is_file()
+
+    # `raw` dry-run & mocked execution
+    raw_dir = tmp_path / "raw_out"
+    assert social_fetch.main(["raw", "justone", "/api/weibo/hot-search/v1", "--dry-run"]) == 0
+    raw_dry = json.loads(capsys.readouterr().out)
+    assert raw_dry["dry_run"] is True and raw_dry["est_max_cost_cny"] == 0.1
+    with patch.object(social_fetch, "call_vendor_raw", return_value=({"code": 0, "data": [{"word": "热搜1"}]}, 0.10)):
+        rc = social_fetch.main(["raw", "justone", "/api/weibo/hot-search/v1", "-o", str(raw_dir)])
+    assert rc == 0
+    assert (raw_dir / "raw.json").is_file() and (raw_dir / "run_log.json").is_file()

@@ -1,0 +1,7 @@
+interface:
+  display_name: "社媒与电商取数 (social-fetch)"
+  short_description: "显式授权调用多平台社媒与电商付费数据接口"
+  default_prompt: "Use $social-fetch to 按用户指定平台与关键词执行单次取数：默认零 DMXAPI，先用 --dry-run 确认预估费用，必要时带 --max-budget 控成本，消费 evidence.md / facts.json 输出结论，不将 run_log.json 费用或报错混入对外文本。"
+
+policy:
+  allow_implicit_invocation: false

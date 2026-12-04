@@ -10,7 +10,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from insightbot.adaptive_brief.adhoc import social_fetch_main
+from insightbot.adaptive_brief.social_fetch import main
 
 if __name__ == "__main__":
-    raise SystemExit(social_fetch_main())
+    raise SystemExit(main())

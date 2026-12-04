@@ -140,7 +140,23 @@ class JustOneDouyinConnector:
 
         keywords = [str(k).strip() for k in (cfg.get("keywords") or []) if str(k).strip()]
         max_search = int(cfg.get("max_search_calls", 2))
-        max_comment = int(cfg.get("max_comment_calls", 2))
+        max_comment = max(0, int(cfg.get("max_comment_calls", 2)))
+        page = max(1, int(cfg.get("page", 1)))
+        sort_raw = str(cfg.get("sort", "general")).strip().lower()
+        dy_sort = {"general": "_0", "popular": "_1", "hot": "_1", "latest": "_2", "time": "_2"}.get(sort_raw, "_0")
+        days = cfg.get("days")
+        dy_time = "_0"
+        if days is not None:
+            try:
+                d_int = int(days)
+                if d_int <= 1:
+                    dy_time = "_1"
+                elif d_int <= 7:
+                    dy_time = "_7"
+                elif d_int <= 182:
+                    dy_time = "_182"
+            except Exception:
+                pass
         keywords = keywords[:max_search]
         if not keywords:
             return [], [], ConnectorStatus(self.name, "skipped", note="no keywords configured")
@@ -157,7 +173,7 @@ class JustOneDouyinConnector:
             try:
                 code, data, msg = _justone_call(
                     "/api/douyin/search-video/v4",
-                    {"keyword": kw, "page": 1, "sortType": "_0", "publishTime": "_0", "duration": "_0"},
+                    {"keyword": kw, "page": page, "sortType": dy_sort, "publishTime": dy_time, "duration": "_0"},
                     token,
                 )
                 api_calls += 1
@@ -320,6 +336,7 @@ class JustOneWeChatConnector:
 
         keywords = [str(k).strip() for k in (cfg.get("keywords") or []) if str(k).strip()]
         max_search = int(cfg.get("max_search_calls", 1))
+        page = max(1, int(cfg.get("page", 1)))
         keywords = keywords[:max_search]
         if not keywords:
             return [], [], ConnectorStatus(self.name, "skipped", note="no keywords configured")
@@ -336,7 +353,7 @@ class JustOneWeChatConnector:
             try:
                 code, data, msg = _justone_call(
                     "/api/weixin/search-article/v1",
-                    {"keyword": kw, "page": 1},
+                    {"keyword": kw, "page": page},
                     token,
                     method="POST_FORM",
                 )
@@ -411,6 +428,11 @@ class JustOneBilibiliConnector:
 
         keywords = [str(k).strip() for k in (cfg.get("keywords") or []) if str(k).strip()]
         max_search = int(cfg.get("max_search_calls", 2))
+        page = max(1, int(cfg.get("page", 1)))
+        sort_raw = str(cfg.get("sort", "general")).strip().lower()
+        bili_order = {"general": "totalrank", "latest": "pubdate", "time": "pubdate", "popular": "click", "hot": "click"}.get(
+            sort_raw, "totalrank"
+        )
         keywords = keywords[:max_search]
         if not keywords:
             return [], [], ConnectorStatus(self.name, "skipped", note="no keywords configured")
@@ -428,7 +450,7 @@ class JustOneBilibiliConnector:
             try:
                 code, data, msg = _justone_call(
                     "/api/bilibili/search-video/v2",
-                    {"keyword": kw, "page": 1, "order": "totalrank"},
+                    {"keyword": kw, "page": page, "order": bili_order},
                     token,
                 )
                 api_calls += 1
@@ -518,6 +540,7 @@ class JustOneCommerceConnector:
         keywords = [str(k).strip() for k in (cfg.get("keywords") or []) if str(k).strip()]
         platforms = [str(p).lower() for p in (cfg.get("platforms") or ["jd", "taobao"])]
         max_keywords = int(cfg.get("max_keywords", 2))
+        page = max(1, int(cfg.get("page", 1)))
         keywords = keywords[:max_keywords]
         if not keywords:
             return [], [], ConnectorStatus(self.name, "skipped", note="no keywords configured")
@@ -532,7 +555,7 @@ class JustOneCommerceConnector:
         for kw in keywords:
             if "jd" in platforms:
                 try:
-                    code, data, msg = _justone_call("/api/jd/search-item-list/v1", {"keyword": kw, "page": 1}, token)
+                    code, data, msg = _justone_call("/api/jd/search-item-list/v1", {"keyword": kw, "page": page}, token)
                     api_calls += 1
                     if code == 0 and isinstance(data, dict):
                         est_cost += 0.15
@@ -574,7 +597,7 @@ class JustOneCommerceConnector:
             if "taobao" in platforms:
                 try:
                     code, data, msg = _justone_call(
-                        "/api/taobao/search-item-list/v1", {"keyword": kw, "page": 1, "sort": "_sale"}, token
+                        "/api/taobao/search-item-list/v1", {"keyword": kw, "page": page, "sort": "_sale"}, token
                     )
                     api_calls += 1
                     if code == 0 and isinstance(data, dict):
@@ -768,6 +791,7 @@ class TikHubSocialConnector:
                 ),
             )
         platform = str(cfg.get("platform", "xiaohongshu")).lower()
+        page = max(1, int(cfg.get("page", 1)))
         keywords = [str(k).strip() for k in (cfg.get("keywords") or []) if str(k).strip()][: int(cfg.get("max_search_calls", 2))]
         endpoint_map = {
             "xiaohongshu": "/api/v1/xiaohongshu/app_v2/search_notes",
@@ -786,7 +810,7 @@ class TikHubSocialConnector:
                 if platform == "douyin":
                     req = urllib.request.Request(
                         f"{self.base_url}{ep}",
-                        data=json.dumps({"keyword": kw, "offset": 0, "count": 10}).encode("utf-8"),
+                        data=json.dumps({"keyword": kw, "offset": (page - 1) * 10, "count": 10}).encode("utf-8"),
                         headers={
                             "Authorization": f"Bearer {api_key}",
                             "Content-Type": "application/json",
@@ -795,7 +819,7 @@ class TikHubSocialConnector:
                         method="POST",
                     )
                 else:
-                    url = f"{self.base_url}{ep}?{urllib.parse.urlencode({'keyword': kw, 'page': 1})}"
+                    url = f"{self.base_url}{ep}?{urllib.parse.urlencode({'keyword': kw, 'page': page})}"
                     req = urllib.request.Request(
                         url,
                         headers={"Authorization": f"Bearer {api_key}", "User-Agent": "curl/8.7.1"},
@@ -869,13 +893,14 @@ class RnoteXhsConnector:
                 ),
             )
         keywords = [str(k).strip() for k in (cfg.get("keywords") or []) if str(k).strip()][: int(cfg.get("max_search_calls", 2))]
+        page = max(1, int(cfg.get("page", 1)))
         facts: list[TextFact] = []
         api_calls = 0
         errors: list[str] = []
         idx = start_fact_idx
         for kw in keywords:
             try:
-                url = f"{self.base_url}/api/v2/crawler/search/notes?{urllib.parse.urlencode({'keyword': kw, 'page': 1})}"
+                url = f"{self.base_url}/api/v2/crawler/search/notes?{urllib.parse.urlencode({'keyword': kw, 'page': page})}"
                 req = urllib.request.Request(url, headers={"X-API-Key": api_key, "User-Agent": "InsightBot-AdaptiveBrief/0.2"})
                 with urllib.request.urlopen(req, timeout=25) as resp:
                     payload = json.loads(resp.read().decode("utf-8"))
@@ -937,7 +962,10 @@ class JzlWeChatConnector:
             return [], [], ConnectorStatus(self.name, "skipped", note="no keywords configured")
 
         endpoint = str(cfg.get("endpoint_url") or self.default_endpoint).strip()
-        period = int(cfg.get("period", 7))
+        period = int(cfg.get("period") or cfg.get("days") or 7)
+        page = max(1, int(cfg.get("page", 1)))
+        sort_raw = str(cfg.get("sort", "general")).strip().lower()
+        sort_type = int(cfg.get("sort_type") or (2 if sort_raw in ("latest", "time") else 1))
         exclude = set(exclude_urls or set())
         seen_urls: set[str] = set()
         facts: list[TextFact] = []
@@ -950,10 +978,10 @@ class JzlWeChatConnector:
             try:
                 body = {
                     "kw": kw,
-                    "sort_type": int(cfg.get("sort_type", 1)),
+                    "sort_type": sort_type,
                     "mode": int(cfg.get("mode", 1)),
                     "period": period,
-                    "page": 1,
+                    "page": page,
                     "key": api_key,
                     "any_kw": "",
                     "ex_kw": "",
@@ -1007,11 +1035,390 @@ class JzlWeChatConnector:
         return facts, [], ConnectorStatus(self.name, status, len(facts), 0, api_calls, round(est_cost, 4), f"{len(facts)} wechat articles")
 
 
+class _JustOneGenericSearchConnector:
+    """Reusable JustOneAPI search connector for Weibo, Zhihu, TikTok, YouTube, Reddit, Twitter, Instagram."""
+
+    def __init__(
+        self,
+        *,
+        name: str,
+        label: str,
+        endpoint: str,
+        unit_cost: float,
+        param_builder: Any,
+        item_parser: Any,
+    ) -> None:
+        self.name = name
+        self.label = label
+        self.endpoint = endpoint
+        self.unit_cost = unit_cost
+        self._param_builder = param_builder
+        self._item_parser = item_parser
+
+    def collect(
+        self,
+        cfg: dict[str, Any],
+        start_fact_idx: int,
+        exclude_urls: set[str] | None = None,
+    ) -> tuple[list[TextFact], list[MetricFact], ConnectorStatus]:
+        if not cfg.get("enabled", False):
+            return [], [], ConnectorStatus(self.name, "skipped", note="disabled in profile")
+        token = _load_justone_token()
+        if not token:
+            return [], [], ConnectorStatus(self.name, "skipped", note="JUSTONEAPI_TOKEN unavailable")
+
+        keywords = [str(k).strip() for k in (cfg.get("keywords") or []) if str(k).strip()]
+        max_search = int(cfg.get("max_search_calls", 2))
+        keywords = keywords[:max_search]
+        if not keywords:
+            return [], [], ConnectorStatus(self.name, "skipped", note="no keywords configured")
+
+        exclude = set(exclude_urls or set())
+        seen_urls: set[str] = set()
+        facts: list[TextFact] = []
+        api_calls = 0
+        est_cost = 0.0
+        errors: list[str] = []
+        idx = start_fact_idx
+
+        for kw in keywords:
+            try:
+                params = self._param_builder(kw, cfg)
+                code, data, msg = _justone_call(self.endpoint, params, token)
+                api_calls += 1
+                if code != 0 or data is None:
+                    errors.append(f"search({kw}): code={code} {msg[:50]}")
+                    continue
+                est_cost += self.unit_cost
+                for parsed in self._item_parser(data, kw)[:8]:
+                    url = str(parsed.get("url") or "").strip()
+                    if url and (url in exclude or url in seen_urls):
+                        continue
+                    if url:
+                        seen_urls.add(url)
+                    facts.append(
+                        TextFact(
+                            fact_id=f"F{idx:03d}",
+                            connector=self.name,
+                            source_name=f"{self.label} · {str(parsed.get('author') or self.label)[:36]}",
+                            title=str(parsed.get("title") or "")[:160],
+                            content=str(parsed.get("content") or "")[:1000],
+                            content_level="search_snippet",
+                            url=url,
+                            published_at=str(parsed.get("published_at") or ""),
+                            query=kw,
+                            metrics=dict(parsed.get("metrics") or {}),
+                        )
+                    )
+                    idx += 1
+            except Exception as exc:
+                errors.append(f"search({kw}): {type(exc).__name__}")
+
+        status = "ok" if facts and not errors else ("partial" if facts else "failed")
+        note = f"{len(keywords)} keywords, {len(facts)} items"
+        if errors:
+            note += f"; errors: {'; '.join(errors[:2])}"
+        return facts, [], ConnectorStatus(self.name, status, len(facts), 0, api_calls, round(est_cost, 4), note)
+
+
+def _extract_list(data: Any, *keys: str) -> list[dict[str, Any]]:
+    if isinstance(data, list):
+        return [x for x in data if isinstance(x, dict)]
+    if not isinstance(data, dict):
+        return []
+    for k in keys:
+        val = data.get(k)
+        if isinstance(val, list):
+            return [x for x in val if isinstance(x, dict)]
+        if isinstance(val, dict):
+            for subk in keys:
+                subv = val.get(subk)
+                if isinstance(subv, list):
+                    return [x for x in subv if isinstance(x, dict)]
+    return []
+
+
+def _weibo_params(kw: str, cfg: dict[str, Any]) -> dict[str, Any]:
+    page = max(1, int(cfg.get("page", 1)))
+    days = int(cfg.get("days") or 30)
+    end_dt = dt.datetime.now(TZ)
+    start_dt = end_dt - dt.timedelta(days=max(1, days))
+    return {
+        "q": kw,
+        "page": page,
+        "startDate": start_dt.strftime("%Y-%m-%d"),
+        "startHour": 0,
+        "endDate": end_dt.strftime("%Y-%m-%d"),
+        "endHour": 23,
+    }
+
+
+def _weibo_parse(data: Any, kw: str) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for it in _extract_list(data, "statuses", "cards", "list", "data", "items"):
+        mblog = it.get("mblog") if isinstance(it.get("mblog"), dict) else it
+        if not isinstance(mblog, dict):
+            continue
+        mid = str(mblog.get("id") or mblog.get("mid") or mblog.get("bid") or "").strip()
+        txt = _strip_tags(mblog.get("text_raw") or mblog.get("text") or "")
+        if not txt and not mid:
+            continue
+        user = mblog.get("user") if isinstance(mblog.get("user"), dict) else {}
+        uid = str(user.get("id") or "").strip()
+        url = str(mblog.get("url") or (f"https://weibo.com/{uid}/{mid}" if uid and mid else f"https://m.weibo.cn/detail/{mid}" if mid else ""))
+        out.append(
+            {
+                "author": user.get("screen_name") or "微博用户",
+                "title": txt[:70] or f"微博 {mid}",
+                "content": txt[:1000],
+                "url": url,
+                "published_at": str(mblog.get("created_at") or "")[:10],
+                "metrics": {
+                    "likes": int(mblog.get("attitudes_count") or 0),
+                    "comments": int(mblog.get("comments_count") or 0),
+                    "shares": int(mblog.get("reposts_count") or 0),
+                },
+            }
+        )
+    return out
+
+
+def _zhihu_params(kw: str, cfg: dict[str, Any]) -> dict[str, Any]:
+    page = max(1, int(cfg.get("page", 1)))
+    return {"keyword": kw, "offset": (page - 1) * 20, "limit": 20}
+
+
+def _zhihu_parse(data: Any, kw: str) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for it in _extract_list(data, "data", "items", "results"):
+        obj = it.get("object") if isinstance(it.get("object"), dict) else it
+        if not isinstance(obj, dict):
+            continue
+        title = _strip_tags(obj.get("title") or (obj.get("question") or {}).get("name") or "")
+        body = _strip_tags(obj.get("excerpt") or obj.get("content") or obj.get("description") or "")
+        url = str(obj.get("url") or "").strip()
+        if url.startswith("https://api.zhihu.com/answers/"):
+            aid = url.rsplit("/", 1)[-1]
+            qid = str((obj.get("question") or {}).get("id") or "").strip()
+            if qid:
+                url = f"https://www.zhihu.com/question/{qid}/answer/{aid}"
+        if not title and not body:
+            continue
+        author = (obj.get("author") or {}).get("name") if isinstance(obj.get("author"), dict) else "知乎用户"
+        out.append(
+            {
+                "author": author or "知乎用户",
+                "title": title[:150] or body[:60],
+                "content": body[:1000],
+                "url": url,
+                "published_at": _fmt_epoch(obj.get("updated_time") or obj.get("created_time")),
+                "metrics": {
+                    "likes": int(obj.get("voteup_count") or 0),
+                    "comments": int(obj.get("comment_count") or 0),
+                },
+            }
+        )
+    return out
+
+
+def _tiktok_parse(data: Any, kw: str) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for it in _extract_list(data, "data", "aweme_list", "items", "list"):
+        aweme = it.get("item") or it.get("aweme_info") or it
+        if not isinstance(aweme, dict):
+            continue
+        aid = str(aweme.get("aweme_id") or aweme.get("id") or "").strip()
+        desc = str(aweme.get("desc") or "").strip()
+        if not aid and not desc:
+            continue
+        author = aweme.get("author") if isinstance(aweme.get("author"), dict) else {}
+        uid = str(author.get("unique_id") or author.get("uniqueId") or "user").strip()
+        stats = aweme.get("statistics") or aweme.get("stats") or {}
+        out.append(
+            {
+                "author": author.get("nickname") or uid,
+                "title": desc[:80] or f"TikTok {aid}",
+                "content": desc[:1000],
+                "url": f"https://www.tiktok.com/@{uid}/video/{aid}" if aid else "",
+                "published_at": _fmt_epoch(aweme.get("create_time") or aweme.get("createTime")),
+                "metrics": {
+                    "plays": int(stats.get("play_count") or stats.get("playCount") or 0),
+                    "likes": int(stats.get("digg_count") or stats.get("diggCount") or 0),
+                    "comments": int(stats.get("comment_count") or stats.get("commentCount") or 0),
+                },
+            }
+        )
+    return out
+
+
+def _youtube_parse(data: Any, kw: str) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for it in _extract_list(data, "contents", "videos", "items", "data", "results"):
+        vid = it.get("video") if isinstance(it.get("video"), dict) else it
+        if not isinstance(vid, dict):
+            continue
+        video_id = str(vid.get("videoId") or vid.get("id") or "").strip()
+        title = str(vid.get("title") or "").strip()
+        if not video_id and not title:
+            continue
+        author = (vid.get("author") or {}).get("title") if isinstance(vid.get("author"), dict) else str(vid.get("channelName") or "YouTube")
+        desc = str(vid.get("descriptionSnippet") or vid.get("description") or "").strip()
+        out.append(
+            {
+                "author": author,
+                "title": title[:150] or f"YouTube {video_id}",
+                "content": desc[:900],
+                "url": f"https://www.youtube.com/watch?v={video_id}" if video_id else "",
+                "published_at": str(vid.get("publishedTimeText") or vid.get("publishedAt") or "")[:20],
+                "metrics": {"views": (vid.get("stats") or {}).get("views") or vid.get("viewCount") or ""},
+            }
+        )
+    return out
+
+
+def _reddit_parse(data: Any, kw: str) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for it in _extract_list(data, "posts", "children", "items", "data", "results"):
+        post = it.get("data") if isinstance(it.get("data"), dict) else it
+        if not isinstance(post, dict):
+            continue
+        title = str(post.get("title") or "").strip()
+        body = str(post.get("selftext") or post.get("body") or post.get("content") or "").strip()
+        permalink = str(post.get("permalink") or "").strip()
+        url = str(post.get("url") or (f"https://www.reddit.com{permalink}" if permalink.startswith("/") else "")).strip()
+        if not title and not body:
+            continue
+        sub = str(post.get("subreddit_name_prefixed") or post.get("subreddit") or "Reddit").strip()
+        out.append(
+            {
+                "author": sub,
+                "title": title[:160],
+                "content": body[:1000] or title,
+                "url": url,
+                "published_at": _fmt_epoch(post.get("created_utc") or post.get("created")),
+                "metrics": {
+                    "score": int(post.get("score") or post.get("ups") or 0),
+                    "comments": int(post.get("num_comments") or 0),
+                },
+            }
+        )
+    return out
+
+
+def _twitter_parse(data: Any, kw: str) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for it in _extract_list(data, "tweets", "timeline", "items", "data", "results"):
+        tid = str(it.get("tweet_id") or it.get("id_str") or it.get("id") or "").strip()
+        text = str(it.get("full_text") or it.get("text") or "").strip()
+        if not text and not tid:
+            continue
+        user = it.get("user") or it.get("author") or {}
+        handle = str((user.get("screen_name") if isinstance(user, dict) else "") or it.get("screen_name") or "").strip()
+        url = f"https://x.com/{handle or 'i'}/status/{tid}" if tid else ""
+        out.append(
+            {
+                "author": f"@{handle}" if handle else "X User",
+                "title": text[:80] or f"Tweet {tid}",
+                "content": text[:1000],
+                "url": url,
+                "published_at": str(it.get("created_at") or "")[:16],
+                "metrics": {
+                    "likes": int(it.get("favorite_count") or it.get("likes") or 0),
+                    "retweets": int(it.get("retweet_count") or it.get("retweets") or 0),
+                    "replies": int(it.get("reply_count") or it.get("replies") or 0),
+                },
+            }
+        )
+    return out
+
+
+def _instagram_parse(data: Any, kw: str) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for it in _extract_list(data, "items", "users", "posts", "hashtags", "data", "results"):
+        uname = str(it.get("username") or (it.get("user") or {}).get("username") or "").strip()
+        code = str(it.get("code") or it.get("shortcode") or "").strip()
+        caption = it.get("caption")
+        cap_txt = caption.get("text") if isinstance(caption, dict) else str(caption or it.get("full_name") or it.get("name") or "")
+        url = f"https://www.instagram.com/p/{code}/" if code else (f"https://www.instagram.com/{uname}/" if uname else "")
+        if not cap_txt and not uname and not code:
+            continue
+        out.append(
+            {
+                "author": f"@{uname}" if uname else "Instagram",
+                "title": str(cap_txt or uname or code)[:120],
+                "content": str(cap_txt)[:900],
+                "url": url,
+                "published_at": _fmt_epoch(it.get("taken_at") or it.get("timestamp")),
+                "metrics": {
+                    "likes": int(it.get("like_count") or 0),
+                    "comments": int(it.get("comment_count") or 0),
+                },
+            }
+        )
+    return out
+
+
 EXTENDED_CONNECTORS = {
     "justone_douyin": JustOneDouyinConnector(),
     "justone_wechat": JustOneWeChatConnector(),
     "justone_bilibili": JustOneBilibiliConnector(),
     "justone_commerce": JustOneCommerceConnector(),
+    "justone_weibo": _JustOneGenericSearchConnector(
+        name="justone_weibo",
+        label="微博",
+        endpoint="/api/weibo/search-all/v2",
+        unit_cost=0.10,
+        param_builder=_weibo_params,
+        item_parser=_weibo_parse,
+    ),
+    "justone_zhihu": _JustOneGenericSearchConnector(
+        name="justone_zhihu",
+        label="知乎",
+        endpoint="/api/zhihu/search/v1",
+        unit_cost=0.20,
+        param_builder=_zhihu_params,
+        item_parser=_zhihu_parse,
+    ),
+    "justone_tiktok": _JustOneGenericSearchConnector(
+        name="justone_tiktok",
+        label="TikTok",
+        endpoint="/api/tiktok/search-post/v1",
+        unit_cost=0.10,
+        param_builder=lambda kw, cfg: {"keyword": kw, "page": max(1, int(cfg.get("page", 1)))},
+        item_parser=_tiktok_parse,
+    ),
+    "justone_youtube": _JustOneGenericSearchConnector(
+        name="justone_youtube",
+        label="YouTube",
+        endpoint="/api/youtube/search/v1",
+        unit_cost=0.10,
+        param_builder=lambda kw, cfg: {"q": kw},
+        item_parser=_youtube_parse,
+    ),
+    "justone_reddit": _JustOneGenericSearchConnector(
+        name="justone_reddit",
+        label="Reddit",
+        endpoint="/api/reddit/search/v1",
+        unit_cost=0.10,
+        param_builder=lambda kw, cfg: {"query": kw},
+        item_parser=_reddit_parse,
+    ),
+    "justone_twitter": _JustOneGenericSearchConnector(
+        name="justone_twitter",
+        label="X/Twitter",
+        endpoint="/api/twitter/search/v1",
+        unit_cost=0.10,
+        param_builder=lambda kw, cfg: {"query": kw},
+        item_parser=_twitter_parse,
+    ),
+    "justone_instagram": _JustOneGenericSearchConnector(
+        name="justone_instagram",
+        label="Instagram",
+        endpoint="/api/instagram/general-search/v1",
+        unit_cost=0.10,
+        param_builder=lambda kw, cfg: {"query": kw},
+        item_parser=_instagram_parse,
+    ),
     "rss": RssConnector(),
     "tikhub_social": TikHubSocialConnector(),
     "rnote_xhs": RnoteXhsConnector(),

@@ -21,7 +21,7 @@ from .models import ConnectorStatus, MetricFact, TextFact
 TZ = ZoneInfo("Asia/Shanghai")
 JUSTONE_BASE = "https://api.justoneapi.com"
 JUSTONE_SEARCH_V2_COST = 0.15
-JUSTONE_SEARCH_V1_COST = 0.15
+JUSTONE_SEARCH_V1_COST = 0.20
 JUSTONE_DETAIL_V1_COST = 0.15
 JUSTONE_COMMENT_V2_COST = 0.15
 DMX_SEARCH_COST = 0.005
@@ -239,9 +239,34 @@ class JustOneXhsConnector:
 
         keywords = [str(k).strip() for k in (cfg.get("keywords") or []) if str(k).strip()]
         max_search = int(cfg.get("max_search_calls", 3))
-        max_detail = int(cfg.get("max_detail_calls", 3))
-        max_comment = int(cfg.get("max_comment_calls", 2))
-        time_filter = str(cfg.get("time_filter", "ONE_MONTH"))
+        max_detail = max(0, int(cfg.get("max_detail_calls", 3)))
+        max_comment = max(0, int(cfg.get("max_comment_calls", 2)))
+        page = max(1, int(cfg.get("page", 1)))
+        skip_volume = bool(cfg.get("skip_volume", False))
+        sort_raw = str(cfg.get("sort", "general")).strip().lower()
+        sort_map = {
+            "general": "general",
+            "latest": "time_descending",
+            "time": "time_descending",
+            "time_descending": "time_descending",
+            "popular": "popularity_descending",
+            "hot": "popularity_descending",
+            "popularity_descending": "popularity_descending",
+        }
+        xhs_sort = sort_map.get(sort_raw, "general")
+        days = cfg.get("days")
+        note_time = "_0"
+        if days is not None:
+            try:
+                d_int = int(days)
+                if d_int <= 1:
+                    note_time = "_1"
+                elif d_int <= 7:
+                    note_time = "_7"
+                elif d_int <= 180:
+                    note_time = "_180"
+            except Exception:
+                pass
         keywords = keywords[:max_search]
         if not keywords:
             return [], [], ConnectorStatus(self.name, "skipped", note="no keywords configured")
@@ -254,7 +279,7 @@ class JustOneXhsConnector:
         est_cost = 0.0
         errors: list[str] = []
 
-        # Step 1: Candidate discovery via search-note/v2 (general sort for median accuracy) + 30d volume via search/v1
+        # Step 1: Candidate discovery via search-note/v2 + optional 30d volume via search/v1
         end_dt = dt.datetime.now(TZ)
         start_dt = end_dt - dt.timedelta(days=30)
         start_str = start_dt.strftime("%Y-%m-%d 00:00:00")
@@ -262,29 +287,30 @@ class JustOneXhsConnector:
 
         for kw in keywords:
             vol_30d: Any = "—"
-            try:
-                vcode, vdata, _ = _justone_get(
-                    "/api/search/v1",
-                    {"keyword": kw, "source": "XIAOHONGSHU", "start": start_str, "end": end_str},
-                    token,
-                    retry=1,
-                )
-                api_calls += 1
-                if vcode == 0 and isinstance(vdata, dict) and vdata.get("totalNumber") is not None:
-                    est_cost += JUSTONE_SEARCH_V1_COST
-                    vol_30d = int(vdata.get("totalNumber") or 0)
-            except Exception:
-                pass
+            if not skip_volume and page == 1:
+                try:
+                    vcode, vdata, _ = _justone_get(
+                        "/api/search/v1",
+                        {"keyword": kw, "source": "XIAOHONGSHU", "start": start_str, "end": end_str},
+                        token,
+                        retry=1,
+                    )
+                    api_calls += 1
+                    if vcode == 0 and isinstance(vdata, dict) and vdata.get("totalNumber") is not None:
+                        est_cost += JUSTONE_SEARCH_V1_COST
+                        vol_30d = int(vdata.get("totalNumber") or 0)
+                except Exception:
+                    pass
 
             try:
                 code, data, msg = _justone_get(
                     "/api/xiaohongshu/search-note/v2",
                     {
                         "keyword": kw,
-                        "page": 1,
-                        "sort": "general",
+                        "page": page,
+                        "sort": xhs_sort,
                         "noteType": "_0",
-                        "noteTime": "_0",
+                        "noteTime": note_time,
                     },
                     token,
                     retry=1,

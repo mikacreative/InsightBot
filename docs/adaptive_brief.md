@@ -14,8 +14,10 @@
 | `insightbot/adaptive_brief/synthesizer.py` | 基于 DMXAPI 结构化 JSON 输出的观点综合、去重增量（Episodic Delta）与硬证据绑定（丢弃无有效 `fact_id` 支撑的结论） |
 | `insightbot/adaptive_brief/renderer.py` | 前端邮件 HTML/纯文本与后端只读事实页（图表、证据抽屉、CSV 导出）渲染；严格隔离运维日志、成本与内部规则 |
 | `insightbot/adaptive_brief/delivery.py` | 腾讯云静态私密路径发布（`https://mika.wang/.../briefs/<token>.html`）、SMTP SSL 邮件发送（支持 `To` + 去重 `Cc`）、IMAP 回复轮询与三层权限规则协调器 |
-| `insightbot/adaptive_brief/adhoc.py` | 轻量单次取数入口（不依赖项目 `profile.yaml` 与 `AutomationHub`；默认纯数据接口零 DMXAPI），提供 `social-fetch` 与 `adhoc` 入口，输出 `facts.json` + `evidence.md`（可选 `--with-web` / `--synthesize`） |
-| `scripts/social-fetch` | 可直接执行的单次多平台社媒/电商取数 CLI（支持软链接到 `~/.local/bin/social-fetch` 全局调用） |
+| `insightbot/adaptive_brief/adhoc.py` | 轻量单次取数引擎（默认纯数据接口零 DMXAPI），支持平台短名解析、单电商拆分（`jd`/`taobao`）、排序/时间窗/分页与 `--dry-run`/`--max-budget` 预算门禁 |
+| `insightbot/adaptive_brief/social_fetch.py` | 完整多平台取数工具箱 CLI：`status`、`guide`、`catalog`、`search`、`item`、`account`、`raw`（覆盖 4 家 vendor 全量端点） |
+| `scripts/social-fetch` | 可直接执行的 CLI 入口（支持软链接到 `~/.local/bin/social-fetch` 全局调用） |
+| `skills/social-fetch/` | 显式触发型 Agent Skill（`allow_implicit_invocation: false`，防止未经确认产生预算消耗） |
 | `insightbot/adaptive_brief/cli.py` | 命令行入口：`run`、`adhoc`、`connectors`、`poll-feedback`、`apply-feedback` |
 
 ## 可插拔取数插件与凭据
@@ -66,27 +68,41 @@ env -u PYTHONPATH PYTHONPATH=. /Users/mikawang/AutomationHub/.venv/bin/python -m
 # 仅轮询邮件回复
 env -u PYTHONPATH PYTHONPATH=. /Users/mikawang/AutomationHub/.venv/bin/python -m insightbot.adaptive_brief poll-feedback --project sunlife
 
-# 查看当前机器可用连接器与凭据就绪状态（不打印密钥明文、零调用）
+# 0 费用检查：凭据状态与参考单价 / Agent 调用指引 / 4 家 vendor 端点目录
 ./scripts/social-fetch status
+./scripts/social-fetch guide
+./scripts/social-fetch catalog --platform xhs
 
-# 可选：软链接到本机 PATH，随时随地直接敲 social-fetch
+# 可选：软链接到本机 PATH 与显式触发 Skill 目录
 ln -sf "$(pwd)/scripts/social-fetch" ~/.local/bin/social-fetch
+ln -sf "$(pwd)/skills/social-fetch" ~/.agents/skills/social-fetch
 
-# 单次纯数据取数：默认 小红书 + 抖音 + 微信（零 DMXAPI，输出 facts.json + evidence.md）
-social-fetch "主题名称" -k "关键词1,关键词2"
+# 1) 多平台关键词检索（默认纯数据接口零 DMXAPI；建议先 --dry-run 核对预估费用）
+social-fetch search "主题名称" -k "关键词1,关键词2" -p xhs,douyin,jzl --days 30 --dry-run
+social-fetch search "主题名称" -k "关键词1,关键词2" -p xhs,douyin,jzl --days 30 --max-budget 2.0 -o ./tmp-evidence
 
-# 用平台短名自选来源（支持 xhs / douyin / wechat / bili / commerce / tikhub / rnote / jzl / rss / web）
-social-fetch "主题名称" -k "关键词1,关键词2" -p xhs,douyin,commerce,jzl -n 2 -o ./tmp-evidence
+# 2) 指定链接 / ID 深读全文与评论（自动识别平台，支持 --vendor rnote / jzl）
+social-fetch item "https://www.xiaohongshu.com/explore/<note_id>" --dry-run
+social-fetch item "https://www.xiaohongshu.com/explore/<note_id>" -o ./tmp-item
+
+# 3) 指定品牌官号 / 达人主页与近期内容（不确定 ID 先 --find）
+social-fetch account "品牌名" -p xhs --find
+social-fetch account "<user_id>" -p xhs -o ./tmp-account
+social-fetch account "公众号名" -p jzl -o ./tmp-wx-acct
+
+# 4) 任意 vendor 端点直调（覆盖蒲公英 / 星图 / 视频号 / 热搜 / Amazon / Shopee / TikHub 全量）
+social-fetch raw justone /api/weibo/hot-search/v1 --dry-run
+social-fetch raw justone /api/weibo/hot-search/v1 -o ./tmp-hot
 
 # 仅在显式需要时启用 DMXAPI（--with-web 追加网页检索，--synthesize 额外输出 brief.md 与 evidence.html）
-social-fetch "主题名称" -k "关键词1,关键词2" --with-web --synthesize
+social-fetch search "主题名称" -k "关键词1,关键词2" --with-web --synthesize
 
 # 等价模块入口（向后兼容）
 env -u PYTHONPATH PYTHONPATH=. python3 -m insightbot.adaptive_brief connectors
 env -u PYTHONPATH PYTHONPATH=. python3 -m insightbot.adaptive_brief adhoc \
   --topic "主题名称" \
   --keywords "关键词1,关键词2" \
-  --connectors "xhs,douyin,wechat"
+  --connectors "xhs,douyin,jzl"
 ```
 
 ## 当前定时试跑入口
