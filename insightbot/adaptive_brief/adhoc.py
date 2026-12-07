@@ -97,7 +97,7 @@ CONNECTOR_META: dict[str, dict[str, Any]] = {
     "tikhub_social": {"scope": "TikHub 社媒搜索 (小红书/抖音，需余额)", "auth": "TIKHUB_API_KEY", "unit_cost_cny": 0.07},
     "rnote_xhs": {"scope": "Rnote 小红书高稳定备源 (~¥0.07/次)", "auth": "RNOTE_API_KEY", "unit_cost_cny": 0.072},
     "jzl_wechat": {"scope": "大家啦/极致了微信检索 (~¥0.02/次，含阅读/点赞/在看)", "auth": "JZL_API_KEY", "unit_cost_cny": 0.02},
-    "qiangua": {"scope": "千瓜本地席位检测（深度结构指标请用 qiangua-insights）", "auth": "local_qiangua", "unit_cost_cny": 0.0},
+    "qiangua": {"scope": "已冻结（防千瓜账号风控封禁，不执行自动调用）", "auth": "local_qiangua", "unit_cost_cny": 0.0},
 }
 
 
@@ -150,7 +150,7 @@ def list_connectors_status() -> list[dict[str, Any]]:
     has_tikhub = bool(load_vendor_key("TIKHUB_API_KEY"))
     has_rnote = bool(load_vendor_key("RNOTE_API_KEY"))
     has_jzl = bool(load_vendor_key("JZL_API_KEY"))
-    has_qiangua = (Path.home() / "AutomationHub/qiangua-insights/scripts/qiangua_cli.py").is_file()
+    has_qiangua = False  # Frozen to protect Qiangua account from anti-bot suspension
 
     auth_ready = {
         "none": True,
@@ -240,7 +240,7 @@ def estimate_adhoc_cost(profile: dict[str, Any], *, synthesize: bool = False) ->
         elif cname == "qiangua":
             est_calls = 0
             est_cny = 0.0
-            detail_note = "local health-check only (free)"
+            detail_note = "frozen (anti-bot risk guardrail)"
         else:
             kws = min(len(cfg.get("keywords") or []), int(cfg.get("max_search_calls", 2)))
             unit = float((CONNECTOR_META.get(cname) or {}).get("unit_cost_cny") or 0.10)
@@ -367,7 +367,7 @@ def build_adhoc_profile(
                 "max_items_per_feed": 4,
             }
         elif cname == "qiangua":
-            connectors_cfg[cname] = {"enabled": True}
+            connectors_cfg[cname] = {"enabled": False}
         else:
             connectors_cfg[cname] = {
                 "enabled": True,

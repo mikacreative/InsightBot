@@ -27,7 +27,8 @@
 | `insightbot/migrate.py` | v1 → v2 自动迁移 |
 | `insightbot/editorial_pipeline.py` | Editorial Pipeline（默认主流程） |
 | `insightbot/smart_brief_runner.py` | 经典简报流程 |
-| `insightbot/adaptive_brief/` | 统一自适应情报简报引擎（实验分支 `feat/adaptive-brief-mvp`，双层交付 + 11 个可插拔取数插件 + 回邮轻自学习，详见 [`docs/adaptive_brief.md`](./docs/adaptive_brief.md)） |
+| `insightbot/adaptive_brief/` | 统一自适应情报简报引擎（实验分支 `feat/adaptive-brief-mvp`，双层交付 + 18 个可插拔取数插件 + 回邮轻自学习，详见 [`docs/adaptive_brief.md`](./docs/adaptive_brief.md)） |
+| `scripts/social-fetch` & `skills/social-fetch/` | 独立多平台社媒/电商取数 CLI 与显式触发 Skill（默认零 DMXAPI，支持 `--dry-run` / `--max-budget` 预算门禁与 4 家 vendor 端点直调） |
 | `scripts/app.py` | Streamlit 管理台（当前为 7 个主标签页） |
 
 ### 当前发送策略

@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+if [[ -x "${REPO_ROOT}/.venv-signal-desk/bin/python" ]]; then
+  PY="${REPO_ROOT}/.venv-signal-desk/bin/python"
+else
+  PY="${PYTHON:-python3}"
+fi
+
+exec env -u PYTHONPATH PYTHONPATH="${REPO_ROOT}" "${PY}" -m insightbot.adaptive_brief.mcp_server "$@"

@@ -15,6 +15,7 @@ import urllib.parse
 import urllib.request
 from zoneinfo import ZoneInfo
 
+from ._usage_log import connector_to_vendor, flag_low_balance, record_social_usage
 from .connectors_ext import EXTENDED_CONNECTORS, load_vendor_key
 from .models import ConnectorStatus, MetricFact, TextFact
 
@@ -88,6 +89,8 @@ def _justone_get(path: str, params: dict[str, Any], token: str, timeout: int = 2
         last_code = int(data.get("code", -1))
         last_data = data.get("data")
         last_msg = str(data.get("message") or "")
+        if last_code in (601, 602):
+            flag_low_balance("justone", f"code={last_code}")
         if last_code == 0 or last_code not in (301, 302, 303) or attempt == retry:
             return last_code, last_data, last_msg
         time.sleep(1.5)
@@ -544,7 +547,12 @@ class JustOneXhsConnector:
 
 
 class QianguaConnector:
-    """Optional Qiangua structure/trend connector with transparent cookie-expiry degradation."""
+    """Frozen placeholder connector.
+
+    Qiangua automation is frozen (2026-12-07) following an account risk warning
+    from Qiangua support regarding non-standard browsers / automated access.
+    Always skips without issuing any network call.
+    """
 
     name = "qiangua"
 
@@ -554,33 +562,15 @@ class QianguaConnector:
         start_fact_idx: int,
         exclude_urls: set[str] | None = None,
     ) -> tuple[list[TextFact], list[MetricFact], ConnectorStatus]:
-        if not cfg.get("enabled", False):
-            return [], [], ConnectorStatus(self.name, "skipped", note="disabled in profile")
-        cli = Path.home() / "AutomationHub/qiangua-insights/scripts/qiangua_cli.py"
-        py = Path.home() / "AutomationHub/.venv/bin/python"
-        if not cli.is_file() or not py.is_file():
-            return [], [], ConnectorStatus(self.name, "skipped", note="local qiangua-insights CLI unavailable")
-        try:
-            res = subprocess.run(
-                [str(py), str(cli), "auth", "health-check"],
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
-            out = (res.stdout or "") + "\n" + (res.stderr or "")
-            if '"status": "expired"' in out or "401" in out or "请登录" in out:
-                return (
-                    [],
-                    [],
-                    ConnectorStatus(
-                        connector=self.name,
-                        status="skipped",
-                        note="千瓜 Cookie 已过期（401），本轮自动跳过结构层指标，不阻塞主链路；如需 SOV/达人金字塔请扫码续签",
-                    ),
-                )
-        except Exception as exc:
-            return [], [], ConnectorStatus(self.name, "skipped", note=f"health-check error: {type(exc).__name__}")
-        return [], [], ConnectorStatus(self.name, "skipped", note="ready (no structure queries configured)")
+        return (
+            [],
+            [],
+            ConnectorStatus(
+                connector=self.name,
+                status="skipped",
+                note="千瓜自动化已冻结（防账号风控封禁）；请使用付费社媒 API（justone_xhs/rnote/tikhub）或人工在常规浏览器查看",
+            ),
+        )
 
 
 CONNECTOR_REGISTRY = {
@@ -648,5 +638,17 @@ def collect_all(
             next_midx += 1
             all_metrics.append(m)
         statuses.append(st)
+
+    for st in statuses:
+        vid = connector_to_vendor(st.connector)
+        if vid and st.api_calls > 0:
+            record_social_usage(
+                vendor=vid,
+                calls=st.api_calls,
+                est_cost_cny=st.est_cost_rmb,
+                platform=st.connector,
+                source="adaptive_brief_collect",
+                ok=(st.status != "failed"),
+            )
 
     return all_facts, all_metrics, statuses

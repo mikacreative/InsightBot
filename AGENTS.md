@@ -47,41 +47,16 @@ Gateway readiness is not required for local UI iteration on `8502`, but it is re
 
 ## Safe Deployment Pattern
 
-Production can be deployed automatically through GitHub Actions:
+Automatic deployment runs via `.github/workflows/deploy-production.yml` (details in `docs/github_actions_production_deploy.md`); if GitHub Environment `production` has no required reviewers, every push to `main` deploys after tests pass. Both automated and manual updates must preserve runtime files (`config.content.json`, `tasks.json`, `channels.json`).
 
-- Workflow: `.github/workflows/deploy-production.yml`
-- Docs: `docs/github_actions_production_deploy.md`
-- The workflow must preserve runtime config files exactly like the manual deployment pattern below.
-- If GitHub Environment `production` has no required reviewers, every push to `main` deploys automatically after tests pass.
-
-Before updating Tencent Cloud production, always inspect the remote working tree:
+Manual update check, backup, reset, and health verification:
 
 ```bash
 ssh -i /Users/mikawang/.ssh/mika.pem ubuntu@111.229.166.6 \
   'sudo bash -lc "cd /home/ubuntu/marketing_bot && git branch --show-current && git rev-parse HEAD && git status --short"'
-```
-
-If production has runtime config changes, back up and restore those files around the Git update:
-
-```bash
-stamp=$(date +%Y%m%d-%H%M%S)
-mkdir -p /root/back-up/main-hotfix-$stamp
-cd /home/ubuntu/marketing_bot
-cp config.content.json /root/back-up/main-hotfix-$stamp/config.content.json
-cp -f tasks.json /root/back-up/main-hotfix-$stamp/tasks.json 2>/dev/null || true
-cp -f channels.json /root/back-up/main-hotfix-$stamp/channels.json 2>/dev/null || true
-git fetch origin
-git reset --hard origin/main
-cp /root/back-up/main-hotfix-$stamp/config.content.json /home/ubuntu/marketing_bot/config.content.json
-systemctl restart insightbot-web.service
-systemctl restart insightbot-scheduler.service
-```
-
-After deployment, verify:
-
-```bash
-systemctl is-active insightbot-web.service
-systemctl is-active insightbot-scheduler.service
+# On host: back up config.content.json / tasks.json / channels.json to /root/back-up/main-hotfix-<stamp>/,
+# git fetch origin && git reset --hard origin/main, restore runtime configs, restart both services, then verify:
+systemctl is-active insightbot-web.service insightbot-scheduler.service
 curl -I -s http://127.0.0.1:8501 | head -n 5
 ```
 
@@ -90,11 +65,12 @@ curl -I -s http://127.0.0.1:8501 | head -n 5
 - **Streamlit state scope (`scripts/app.py`)**: define cross-section display variables (e.g. `active_task_name`) immediately after task selection/state loading, before any conditional tab branch uses them. Test the exact affected workflow (such as `验证与调试 -> 立即刷新健康度 -> No Push Diagnosis`) on port `8502`, not just page load.
 - **WeCom UTF-8 byte budget**: budget WeCom Markdown chunks strictly by `len(content.encode("utf-8"))` (not `len(content)`), reserving bytes for continuation hints such as `(2/2)`. Keep byte-size assertions (`<= WECOM_SOFT_LIMIT_BYTES`) in tests. When a push clips mid-sentence, inspect sent payload byte sizes before blaming the editorial pipeline.
 
-## Adaptive Brief Engine Boundaries (`feat/adaptive-brief-mvp`)
+## Adaptive Brief Engine & `social-fetch` Boundaries (`feat/adaptive-brief-mvp`)
 
-Architecture, 11 pluggable connectors, and CLI reference live in `docs/adaptive_brief.md`. Hard rules for agents:
+Architecture, 18 pluggable connectors, and CLI reference live in `docs/adaptive_brief.md` (skill policy in `skills/social-fetch/SKILL.md`). Hard rules for agents:
 
-- **Zero reader-facing ops leakage**: rendered HTML emails and hosted read-only evidence pages (`https://mika.wang/<private-path>/briefs/*.html`) must never expose API cost estimates, connector error tables, internal `guidelines` breakdowns, `MVP`/round labels (`R4`), `profile_rev` strings, or verbatim raw search dumps. Keep ops telemetry strictly in local `run_log.json`.
+- **Zero reader-facing ops leakage**: rendered HTML emails, `evidence.md`, and hosted read-only evidence pages (`https://mika.wang/<private-path>/briefs/*.html`) must never expose API cost estimates, connector error tables, internal `guidelines` breakdowns, `MVP`/round labels (`R4`), `profile_rev` strings, or verbatim raw search dumps. Keep ops telemetry strictly in local `run_log.json`.
+- **Explicit trigger & budget gate (`social-fetch`)**: `skills/social-fetch` uses `allow_implicit_invocation: false` — never call paid social/commerce APIs unless explicitly requested. Default to zero DMXAPI (do not add `--with-web`/`--synthesize` unless asked); run `--dry-run` before paid calls and enforce `--max-budget <CNY>` (confirm with user when estimate exceeds ¥3.00).
 - **Three-tier feedback authority**: only `trusted_editors` replies mutate `profile.yaml` (with `profile_rev` snapshot); `team_members` replies queue into `team_suggestions` (never auto-mutating Profile); external senders quarantine into `pending_feedback` without auto-reply.
 - **Client & credential isolation**: project runtime state (`~/.local/state/insightbot-adaptive/`) and vendor keys (`~/.config/automationhub/vendors.env`, `vendor-accounts.txt`, `status-push.env`, `dmxapi.env`) are local-only `chmod 600` and never enter Git. Never leak unannounced client budgets, quotes, SOWs, or internal shortlists into external search queries or hosted static pages.
 

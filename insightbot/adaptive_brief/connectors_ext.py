@@ -31,6 +31,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from zoneinfo import ZoneInfo
 
+from ._usage_log import flag_low_balance, update_observed_balance
 from .models import ConnectorStatus, MetricFact, TextFact
 
 TZ = ZoneInfo("Asia/Shanghai")
@@ -113,6 +114,8 @@ def _justone_call(
         last_code = int(body.get("code", -1))
         last_data = body.get("data")
         last_msg = str(body.get("message") or "")
+        if last_code in (601, 602):
+            flag_low_balance("justone", f"code={last_code}")
         if last_code == 0 or last_code not in (301, 302, 303) or attempt == retry:
             return last_code, last_data, last_msg
         time.sleep(1.5)
@@ -998,6 +1001,11 @@ class JzlWeChatConnector:
                     payload = json.loads(resp.read().decode("utf-8"))
                 api_calls += 1
                 est_cost += float(payload.get("cost_money") or 0.02)
+                if payload.get("remain_money") is not None:
+                    try:
+                        update_observed_balance("jzl", float(payload["remain_money"]))
+                    except (TypeError, ValueError):
+                        pass
                 if int(payload.get("code", -1)) != 0:
                     errors.append(f"{kw}: code={payload.get('code')} {str(payload.get('msg') or '')[:40]}")
                     continue

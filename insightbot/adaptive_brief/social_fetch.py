@@ -26,6 +26,7 @@ import urllib.parse
 import urllib.request
 from zoneinfo import ZoneInfo
 
+from ._usage_log import record_social_usage
 from .adhoc import (
     _slugify,
     list_connectors_status,
@@ -311,7 +312,18 @@ def call_vendor_raw(
         if json_body:
             req_params.update(json_body)
         code, data, msg = _justone_call(path, req_params, token, method=m, timeout=timeout)
-        return {"code": code, "message": msg, "data": data}, (est_cost if code == 0 else 0.0)
+        billed = est_cost if code == 0 else 0.0
+        record_social_usage(
+            vendor="justone",
+            calls=1,
+            est_cost_cny=billed,
+            endpoint=path,
+            source="social_fetch_raw",
+            ok=(code == 0),
+            low_balance_signal=(code in (601, 602)),
+            error_code="" if code == 0 else f"code={code}",
+        )
+        return {"code": code, "message": msg, "data": data}, billed
 
     if v == "rnote":
         key = load_vendor_key("RNOTE_API_KEY")
@@ -327,7 +339,17 @@ def call_vendor_raw(
             headers["Content-Type"] = "application/json"
         req = urllib.request.Request(url, data=body_bytes, headers=headers, method=("POST" if body_bytes is not None and m == "GET" else m))
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8")), CATALOG_PRICE_MAP.get((v, path), 0.072)
+            out = json.loads(resp.read().decode("utf-8"))
+        billed = CATALOG_PRICE_MAP.get((v, path), 0.072)
+        record_social_usage(
+            vendor="rnote",
+            calls=1,
+            est_cost_cny=billed,
+            endpoint=path,
+            source="social_fetch_raw",
+            ok=True,
+        )
+        return out, billed
 
     if v == "tikhub":
         key = load_vendor_key("TIKHUB_API_KEY")
@@ -347,7 +369,17 @@ def call_vendor_raw(
                 url = f"{url}?{urllib.parse.urlencode(p)}"
             req = urllib.request.Request(url, headers=headers, method=m)
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8")), CATALOG_PRICE_MAP.get((v, path), 0.07)
+            out = json.loads(resp.read().decode("utf-8"))
+        billed = CATALOG_PRICE_MAP.get((v, path), 0.07)
+        record_social_usage(
+            vendor="tikhub",
+            calls=1,
+            est_cost_cny=billed,
+            endpoint=path,
+            source="social_fetch_raw",
+            ok=True,
+        )
+        return out, billed
 
     if v == "jzl":
         key = load_vendor_key("JZL_API_KEY")
@@ -370,6 +402,23 @@ def call_vendor_raw(
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             out = json.loads(resp.read().decode("utf-8"))
         cost = float(out.get("cost_money") or CATALOG_PRICE_MAP.get((v, path), 0.05))
+        rem_bal: float | None = None
+        if isinstance(out, dict) and out.get("remain_money") is not None:
+            try:
+                rem_bal = float(out["remain_money"])
+            except (TypeError, ValueError):
+                rem_bal = None
+        code_val = out.get("code", 0) if isinstance(out, dict) else 0
+        record_social_usage(
+            vendor="jzl",
+            calls=1,
+            est_cost_cny=cost,
+            endpoint=path,
+            source="social_fetch_raw",
+            ok=(int(code_val) == 0),
+            balance_cny=rem_bal,
+            error_code="" if int(code_val) == 0 else f"code={code_val}",
+        )
         return out, cost
 
     raise ValueError(f"不支持的 vendor: {vendor}（可选: justone / tikhub / rnote / jzl）")
