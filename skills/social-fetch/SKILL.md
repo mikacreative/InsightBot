@@ -1,6 +1,6 @@
 ---
 name: social-fetch
-description: 仅当用户明确点名 social-fetch（或 $social-fetch），或明确授权调用付费社媒/电商数据接口（JustOneAPI / TikHub / Rnote / 大家啦极致了）时触发。普通营销调研、未点名工具、或仅需公开网页搜索/千瓜/免费资料时均不自动触发。用于通过本机 social-fetch CLI 执行带预算预估（--dry-run / --max-budget）的多平台关键词检索、单条链接深读与评论抓取、品牌官号/达人主页调研，以及 4 家 vendor 全量端点直调。
+description: 仅当用户明确点名 social-fetch（或 $social-fetch / /social-fetch），或明确授权调用付费社媒/电商数据接口（JustOneAPI / TikHub / Rnote / 大家啦极致了）时触发。普通营销调研、未点名工具、或仅需公开网页搜索/千瓜/免费资料时均不自动触发。用于通过本机 social-fetch CLI 执行带预算预估（--dry-run / --max-budget）的多平台关键词检索、单条链接深读与评论抓取、品牌官号/达人主页调研，以及 4 家 vendor 全量端点直调。
 ---
 
 # social-fetch（付费社媒 / 电商多平台取数工具箱）
@@ -8,7 +8,7 @@ description: 仅当用户明确点名 social-fetch（或 $social-fetch），或�
 ## 触发与预算门禁（必须先读）
 
 1. **仅显式触发**：
-   - 只有用户明确提到 `social-fetch` / `$social-fetch`，或明确要求调用 JustOneAPI / TikHub / Rnote / 极致了等付费社媒/电商接口时才能调用。
+   - 只有用户明确提到 `social-fetch` / `$social-fetch` / `/social-fetch`，或明确要求调用 JustOneAPI / TikHub / Rnote / 极致了等付费社媒/电商接口时才能调用。
    - Codex 侧通过 `agents/openai.yaml` 的 `policy.allow_implicit_invocation: false` 禁止隐式触发；其他 agent 必须遵守同样纪律，**不得在普通调研中擅自执行付费取数**。
 2. **默认零 DMXAPI**：
    - 不要主动加 `--with-web` 或 `--synthesize`（除非用户明确要求用 DMXAPI 网页检索或 DMXAPI 综合）。Agent 自身已有检索和总结能力，只用 `social-fetch` 取纯平台数据。
