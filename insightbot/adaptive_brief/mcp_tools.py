@@ -63,7 +63,14 @@ def list_mcp_tools(principal: AuthPrincipal | None = None) -> list[dict[str, Any
                     "sort": {"type": "string", "enum": ["general", "latest", "popular"], "default": "general"},
                     "max_calls": {"type": "integer", "default": 2, "minimum": 1, "maximum": 10},
                     "no_detail": {"type": "boolean", "default": False},
+                    "max_detail": {"type": "integer", "minimum": 0, "maximum": 10, "description": "可选：正文详情抓取上限"},
+                    "max_comments": {"type": "integer", "minimum": 0, "maximum": 10, "description": "可选：评论区抓取上限"},
                     "skip_volume": {"type": "boolean", "default": False},
+                    "exclude_urls": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "已引用过的历史链接列表，采集时自动去重跳过",
+                    },
                     "dry_run": {"type": "boolean", "default": False, "description": "仅预估费用，不发真实网络请求"},
                     "max_budget": {"type": "number", "description": "单次预算护栏（CNY）"},
                 },
@@ -199,6 +206,9 @@ def execute_mcp_tool(
         dry_run = bool(args.get("dry_run", False))
         kw = [str(k) for k in (args.get("keywords") or [])] or None
         plats = [str(p) for p in (args.get("platforms") or [])] or None
+        exclude_urls = [str(u).strip() for u in (args.get("exclude_urls") or []) if str(u).strip()] or None
+        max_detail = int(args["max_detail"]) if args.get("max_detail") is not None else None
+        max_comments = int(args["max_comments"]) if args.get("max_comments") is not None else None
         req_max_budget = args.get("max_budget")
 
         # Pre-flight estimate for budget guard
@@ -210,7 +220,10 @@ def execute_mcp_tool(
             sort=str(args.get("sort", "general")),
             days=args.get("days"),
             no_detail=bool(args.get("no_detail", False)),
+            max_detail=max_detail,
+            max_comments=max_comments,
             skip_volume=bool(args.get("skip_volume", False)),
+            exclude_urls=exclude_urls,
             dry_run=True,
         )
         if dry_run:
@@ -230,12 +243,16 @@ def execute_mcp_tool(
                 sort=str(args.get("sort", "general")),
                 days=args.get("days"),
                 no_detail=bool(args.get("no_detail", False)),
+                max_detail=max_detail,
+                max_comments=max_comments,
                 skip_volume=bool(args.get("skip_volume", False)),
+                exclude_urls=exclude_urls,
                 dry_run=False,
                 max_budget=effective_budget,
                 out_dir=Path(tmpdir),
             )
-            actual_cost = float(res.get("est_cost_cny", est_cost) or 0.0)
+            conn_cost = sum(float(c.get("est_cost_rmb") or 0.0) for c in (res.get("connector_statuses") or []))
+            actual_cost = round(float(res.get("est_cost_cny", conn_cost) or 0.0), 4)
             record_key_spend(principal.key_id, tool=tool_name, est_cost_cny=actual_cost, ok=True, usage_path=usage_path)
             return _read_bundle_summary(res)
 

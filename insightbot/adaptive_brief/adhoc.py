@@ -508,6 +508,7 @@ def run_adhoc(
     max_detail: int | None = None,
     max_comments: int | None = None,
     skip_volume: bool = False,
+    exclude_urls: set[str] | list[str] | None = None,
     synthesize: bool = False,
     dry_run: bool = False,
     max_budget: float | None = None,
@@ -556,7 +557,8 @@ def run_adhoc(
     target_dir = Path(out_dir).expanduser() if out_dir else (Path.cwd() / "adhoc-runs" / run_id)
     target_dir.mkdir(parents=True, exist_ok=True)
 
-    text_facts, metric_facts, conn_statuses = collect_all(profile)
+    exclude_set = {str(u).strip() for u in (exclude_urls or []) if str(u).strip()} or None
+    text_facts, metric_facts, conn_statuses = collect_all(profile, exclude_urls=exclude_set)
 
     facts_payload = {
         "run_id": run_id,

@@ -17,6 +17,8 @@
 | `insightbot/adaptive_brief/delivery.py` | 腾讯云静态私密路径发布（`https://mika.wang/.../briefs/<token>.html`）、SMTP SSL 邮件发送（支持 `To` + 去重 `Cc`）、IMAP 回复轮询与三层权限规则协调器 |
 | `insightbot/adaptive_brief/adhoc.py` | 轻量单次取数引擎（默认纯数据接口零 DMXAPI），支持平台短名解析、单电商拆分（`jd`/`taobao`）、排序/时间窗/分页与 `--dry-run`/`--max-budget` 预算门禁 |
 | `insightbot/adaptive_brief/social_fetch.py` | 完整多平台取数工具箱 CLI：`status`、`guide`、`catalog`、`search`、`item`、`account`、`raw`（覆盖 4 家 vendor 全量端点） |
+| `insightbot/adaptive_brief/mcp_server.py` / `mcp_tools.py` / `mcp_auth.py` | `social-fetch-mcp` 双传输 MCP 服务端（`stdio` + 带 Bearer 鉴权与按 Key 预算护栏的 Streamable HTTP） |
+| `insightbot/adaptive_brief/mcp_client.py` | 零依赖 Streamable-HTTP MCP 客户端，支持项目简报按 `collection.mode: mcp` 通过远程 `social-fetch-mcp` 取数并透传 `exclude_urls` |
 | `scripts/social-fetch` | 可直接执行的 CLI 入口（支持软链接到 `~/.local/bin/social-fetch` 全局调用） |
 | `skills/social-fetch/` | 显式触发型 Agent Skill（`allow_implicit_invocation: false`，防止未经确认产生预算消耗） |
 | `insightbot/adaptive_brief/cli.py` | 命令行入口：`run`、`adhoc`、`connectors`、`poll-feedback`、`apply-feedback` |
@@ -63,11 +65,27 @@
 - 读者可见的 HTML 邮件与只读网页**严禁出现**：API 估算成本、连接器错误表、内部 `guidelines` 拆解、`MVP`/轮次编号（如 `R4`）、`profile_rev` 版本串、原始全文转储。运维诊断仅写入本地 `issues/<issue_id>/run_log.json`。
 - 外部检索词与只读网页不得包含客户未公开预算、报价、SOW 或内部未定名单。
 
+## 通过 `social-fetch-mcp` 执行采集（`collection.mode: mcp`）
+
+项目 `profile.yaml` 默认 `collection.mode: local`（本机直调）；切到 `mcp` 后，`web_search` / `rss` / `qiangua` 仍在本地执行，其余付费社媒/电商连接器按平台分组经认证的 `social-fetch-mcp` 执行，自带按项目 Key 的日/次预算熔断、实际消耗记账与历史 URL 去重（`exclude_urls`）：
+
+```yaml
+collection:
+  mode: mcp
+  mcp:
+    url: https://mika.wang/social-fetch-mcp/mcp
+    token_env: SUNLIFE_MCP_TOKEN   # 存放在本机 ~/.config/automationhub/vendors.env（chmod 600）
+    per_connector_max_budget: 2.5
+    fallback_to_local: false       # 默认 false，避免绕过 MCP 预算熔断
+```
+
+也可在命令行临时覆盖模式：`python -m insightbot.adaptive_brief run --project sunlife --collection-mode mcp --dry-run --no-publish --no-poll`。
+
 ## 常用命令与验证
 
 ```bash
 # 单元测试与语法检查
-env -u PYTHONPATH PYTHONPATH=. .venv-signal-desk/bin/python -m pytest -q tests/test_adaptive_brief.py -p no:cacheprovider
+env -u PYTHONPATH PYTHONPATH=. .venv-signal-desk/bin/python -m pytest -q tests/test_adaptive_brief.py tests/test_social_fetch_mcp.py -p no:cacheprovider
 env -u PYTHONPATH PYTHONPATH=. .venv-signal-desk/bin/python -m compileall -q insightbot/adaptive_brief
 
 # 本地 Dry Run（不发邮件、不发布网页、不轮询 IMAP）

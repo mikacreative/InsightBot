@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 from .adhoc import DEFAULT_ADHOC_CONNECTORS, list_connectors_status, run_adhoc
 from .connectors import collect_all
 from .delivery import poll_imap_replies, process_feedback, publish_evidence_page, record_episode, send_brief_email
+from .mcp_client import collect_via_mcp
 from .models import load_memory, load_profile, project_dir
 from .renderer import render_email_html, render_email_text, render_evidence_html
 from .synthesizer import synthesize_brief
@@ -25,6 +26,7 @@ def run_issue(
     *,
     round_label: str | None = None,
     window_label: str | None = None,
+    collection_mode: str | None = None,
     send_email: bool = True,
     publish_web: bool = True,
     poll_replies_first: bool = True,
@@ -58,7 +60,13 @@ def run_issue(
     for ep in episodes[-3:]:
         exclude_urls.update(ep.get("cited_urls") or [])
 
-    text_facts, metric_facts, conn_statuses = collect_all(profile, exclude_urls=exclude_urls)
+    collection_cfg = profile.get("collection") or {}
+    effective_mode = str(collection_mode or collection_cfg.get("mode") or "local").strip().lower()
+    if effective_mode == "mcp":
+        text_facts, metric_facts, conn_statuses = collect_via_mcp(profile, exclude_urls=exclude_urls)
+    else:
+        effective_mode = "local"
+        text_facts, metric_facts, conn_statuses = collect_all(profile, exclude_urls=exclude_urls)
 
     adjustment_banner = str(memory.get("pending_adjustment_banner") or "").strip()
     brief = synthesize_brief(
@@ -99,6 +107,7 @@ def run_issue(
         "round_label": r_label,
         "generated_at": brief.generated_at,
         "profile_rev": brief.profile_rev,
+        "collection_mode": effective_mode,
         "connector_statuses": [c.to_dict() for c in brief.connector_statuses],
         "llm_meta": brief.llm_meta,
         "active_guidelines": brief.active_guidelines,
@@ -158,6 +167,7 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--project", required=True)
     p_run.add_argument("--round-label", default=None)
     p_run.add_argument("--window", default=None)
+    p_run.add_argument("--collection-mode", choices=["local", "mcp"], default=None, help="Override profile collection.mode")
     p_run.add_argument("--dry-run", action="store_true", help="Skip SMTP email send")
     p_run.add_argument("--no-publish", action="store_true", help="Skip static HTML SSH publish")
     p_run.add_argument("--no-poll", action="store_true", help="Skip IMAP reply poll before run")
@@ -216,6 +226,7 @@ def main(argv: list[str] | None = None) -> int:
             args.project,
             round_label=args.round_label,
             window_label=args.window,
+            collection_mode=args.collection_mode,
             send_email=not args.dry_run,
             publish_web=not args.no_publish,
             poll_replies_first=not args.no_poll,
