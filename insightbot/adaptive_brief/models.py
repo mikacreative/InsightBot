@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 import datetime as dt
 import json
@@ -129,6 +130,8 @@ class BriefPackage:
     llm_meta: dict[str, Any] = field(default_factory=dict)
     evidence_url: str = ""
     evidence_token: str = ""
+    edition: str = ""
+    edition_title: str = ""
 
     def fact_map(self) -> dict[str, TextFact]:
         return {f.fact_id: f for f in self.text_facts}
@@ -154,6 +157,8 @@ class BriefPackage:
             "llm_meta": self.llm_meta,
             "evidence_url": self.evidence_url,
             "evidence_token": self.evidence_token,
+            "edition": self.edition,
+            "edition_title": self.edition_title,
         }
 
 
@@ -173,6 +178,7 @@ class EpisodicSlice:
     cited_urls: list[str]
     metric_snapshot: dict[str, Any] = field(default_factory=dict)
     adjustment_applied: str = ""
+    edition: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -276,3 +282,137 @@ def save_memory(pdir: Path, memory: dict[str, Any]) -> Path:
     tmp.write_text(json.dumps(memory, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     tmp.replace(path)
     return path
+
+
+def is_first_monday(day: dt.date) -> bool:
+    """Return True when ``day`` is the first Monday of its calendar month."""
+    return day.weekday() == 0 and 1 <= day.day <= 7
+
+
+def select_scheduled_edition(profile: dict[str, Any], today: dt.date | None = None) -> str:
+    """Pick the active edition for ``today`` according to ``profile.schedule`` rules.
+
+    Supported ``profile.schedule`` keys:
+      - ``default_edition``: fallback edition (defaults to ``profile.default_edition`` or ``"daily"`` if defined).
+      - ``monthly_first_monday_edition``: overrides default on the 1st Monday of each month.
+      - ``monthly_day_overrides``: mapping ``{day_of_month: edition_name}``.
+      - ``weekday_overrides``: mapping ``{weekday_0_mon_6_sun: edition_name}``.
+    """
+    day = today or dt.datetime.now(TZ).date()
+    editions = profile.get("editions") if isinstance(profile.get("editions"), dict) else {}
+    sched = profile.get("schedule") if isinstance(profile.get("schedule"), dict) else {}
+
+    monthly_day_map = sched.get("monthly_day_overrides")
+    if isinstance(monthly_day_map, dict):
+        for k, v in monthly_day_map.items():
+            try:
+                if int(k) == day.day and str(v).strip():
+                    return str(v).strip()
+            except (TypeError, ValueError):
+                continue
+
+    first_mon_ed = str(sched.get("monthly_first_monday_edition") or "").strip()
+    if first_mon_ed and is_first_monday(day):
+        return first_mon_ed
+
+    weekday_map = sched.get("weekday_overrides")
+    if isinstance(weekday_map, dict):
+        for k, v in weekday_map.items():
+            try:
+                if int(k) == day.weekday() and str(v).strip():
+                    return str(v).strip()
+            except (TypeError, ValueError):
+                continue
+
+    default_ed = str(sched.get("default_edition") or profile.get("default_edition") or "").strip()
+    if default_ed:
+        return default_ed
+    if "daily" in editions:
+        return "daily"
+    return ""
+
+
+def resolve_edition_profile(
+    profile: dict[str, Any],
+    edition: str | None = None,
+    *,
+    today: dt.date | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Return an in-memory effective profile copy and metadata for a named or ``auto`` edition.
+
+    Never mutates the caller's profile dict or on-disk ``profile.yaml``.
+    """
+    eff = deepcopy(profile)
+    editions = eff.get("editions") if isinstance(eff.get("editions"), dict) else {}
+    requested = str(edition or "").strip()
+    if requested.lower() == "auto":
+        resolved = select_scheduled_edition(eff, today=today)
+    elif requested:
+        resolved = requested
+    else:
+        resolved = str(eff.get("default_edition") or "").strip()
+
+    if not resolved:
+        return eff, {"edition": "", "edition_title": "", "edition_focus": ""}
+
+    if resolved not in editions or not isinstance(editions[resolved], dict):
+        avail = ", ".join(sorted(editions.keys())) if editions else "(none)"
+        raise ValueError(f"Unknown edition {resolved!r}; available editions: {avail}")
+
+    ed_cfg = editions[resolved]
+
+    # 1. Connector allowlist & per-connector overrides (strict isolation of paid sources)
+    connectors_cfg = eff.setdefault("connectors", {})
+    if "connectors_only" in ed_cfg and isinstance(ed_cfg["connectors_only"], list):
+        allowed = {str(c).strip() for c in ed_cfg["connectors_only"] if str(c).strip()}
+        for cname, cval in connectors_cfg.items():
+            if isinstance(cval, dict):
+                cval["enabled"] = cname in allowed
+        for cname in allowed:
+            if cname not in connectors_cfg:
+                connectors_cfg[cname] = {"enabled": True}
+
+    overrides = ed_cfg.get("connector_overrides")
+    if isinstance(overrides, dict):
+        for cname, patch_cfg in overrides.items():
+            if not isinstance(patch_cfg, dict):
+                continue
+            cur = connectors_cfg.setdefault(cname, {})
+            if isinstance(cur, dict):
+                cur.update(patch_cfg)
+
+    # 2. Collection mode / MCP overrides
+    if ed_cfg.get("collection_mode"):
+        eff.setdefault("collection", {})["mode"] = str(ed_cfg["collection_mode"]).strip().lower()
+    if isinstance(ed_cfg.get("collection"), dict):
+        col = eff.setdefault("collection", {})
+        for k, v in ed_cfg["collection"].items():
+            if k == "mcp" and isinstance(v, dict):
+                col.setdefault("mcp", {}).update(v)
+            else:
+                col[k] = v
+
+    # 3. Delivery overrides (subject_prefix, window_label, cc, etc.)
+    delivery_cfg = eff.setdefault("delivery", {})
+    for key in ("subject_prefix", "window_label", "publish_readonly_web", "recipient", "cc"):
+        if key in ed_cfg and ed_cfg[key] is not None:
+            delivery_cfg[key] = ed_cfg[key]
+    if isinstance(ed_cfg.get("delivery"), dict):
+        delivery_cfg.update(ed_cfg["delivery"])
+
+    # 4. Procedural overrides (e.g. max_findings)
+    if ed_cfg.get("max_findings") is not None:
+        eff.setdefault("procedural", {})["max_findings"] = max(1, min(5, int(ed_cfg["max_findings"])))
+
+    edition_title = str(
+        ed_cfg.get("edition_title")
+        or (ed_cfg.get("delivery") or {}).get("edition_title")
+        or ""
+    ).strip()
+    edition_focus = str(ed_cfg.get("edition_focus") or "").strip()
+
+    return eff, {
+        "edition": resolved,
+        "edition_title": edition_title,
+        "edition_focus": edition_focus,
+    }

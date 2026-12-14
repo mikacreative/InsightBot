@@ -1,0 +1,15 @@
+[Unit]
+Description=InsightBot Adaptive Brief Runner (%i)
+After=network-online.target social-fetch-mcp.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+WorkingDirectory=/home/ubuntu/insightbot-adaptive
+Environment=PYTHONUNBUFFERED=1
+Environment=TZ=Asia/Shanghai
+ExecStart=/home/ubuntu/insightbot-adaptive/scripts/adaptive-brief-run --project %i --edition auto
+TimeoutStartSec=420
+StandardOutput=journal
+StandardError=journal

@@ -14,14 +14,16 @@
 | `insightbot/adaptive_brief/connectors_ext.py` | 扩展取数插件：JustOneAPI 抖音/微信/B站/电商（京东·淘宝，支持单选）/微博/知乎/TikTok/YouTube/Reddit/X·Twitter/Instagram、公开 RSS/Atom、TikHub（小红书+抖音）、Rnote（小红书备源）、大家啦/极致了（微信补充源） |
 | `insightbot/adaptive_brief/synthesizer.py` | 基于 DMXAPI 结构化 JSON 输出的观点综合、去重增量（Episodic Delta）与硬证据绑定（丢弃无有效 `fact_id` 支撑的结论） |
 | `insightbot/adaptive_brief/renderer.py` | 前端邮件 HTML/纯文本与后端只读事实页（图表、证据抽屉、CSV 导出）渲染；严格隔离运维日志、成本与内部规则 |
-| `insightbot/adaptive_brief/delivery.py` | 腾讯云静态私密路径发布（`https://mika.wang/.../briefs/<token>.html`）、SMTP SSL 邮件发送（支持 `To` + 去重 `Cc`）、IMAP 回复轮询与三层权限规则协调器 |
+| `insightbot/adaptive_brief/delivery.py` | 本机直写或 SSH 发布只读静态页（`https://mika.wang/.../briefs/<token>.html`）、国内直连 SMTP SSL/STARTTLS 发信（支持 `To` + 去重 `Cc` 与主理人独立告警）、有界 IMAP `SINCE` + `BODY.PEEK` 回复轮询与三层权限规则协调器 |
+| `insightbot/adaptive_brief/runner.py` | 生产级定时执行器：单项目多档位（`daily` / `monthly_xhs` / `auto`）、`flock` 并发锁、同日幂等回执、零费用 `--check` 预检、仅单发主理人的待审反馈提醒与失败告警 |
+| `scripts/adaptive-brief-run` | 云端/本机 `systemd` 定时入口封装脚本 |
 | `insightbot/adaptive_brief/adhoc.py` | 轻量单次取数引擎（默认纯数据接口零 DMXAPI），支持平台短名解析、单电商拆分（`jd`/`taobao`）、排序/时间窗/分页与 `--dry-run`/`--max-budget` 预算门禁 |
 | `insightbot/adaptive_brief/social_fetch.py` | 完整多平台取数工具箱 CLI：`status`、`guide`、`catalog`、`search`、`item`、`account`、`raw`（覆盖 4 家 vendor 全量端点） |
 | `insightbot/adaptive_brief/mcp_server.py` / `mcp_tools.py` / `mcp_auth.py` | `social-fetch-mcp` 双传输 MCP 服务端（`stdio` + 带 Bearer 鉴权与按 Key 预算护栏的 Streamable HTTP） |
 | `insightbot/adaptive_brief/mcp_client.py` | 零依赖 Streamable-HTTP MCP 客户端，支持项目简报按 `collection.mode: mcp` 通过远程 `social-fetch-mcp` 取数并透传 `exclude_urls` |
 | `scripts/social-fetch` | 可直接执行的 CLI 入口（支持软链接到 `~/.local/bin/social-fetch` 全局调用） |
 | `skills/social-fetch/` | 显式触发型 Agent Skill（`allow_implicit_invocation: false`，防止未经确认产生预算消耗） |
-| `insightbot/adaptive_brief/cli.py` | 命令行入口：`run`、`adhoc`、`connectors`、`poll-feedback`、`apply-feedback` |
+| `insightbot/adaptive_brief/cli.py` | 命令行入口：`run`、`run-scheduled`、`mail-test`、`adhoc`、`connectors`、`poll-feedback`、`apply-feedback` |
 
 ## 可插拔取数插件与凭据
 
@@ -131,6 +133,7 @@ env -u PYTHONPATH PYTHONPATH=. python3 -m insightbot.adaptive_brief adhoc \
   --connectors "xhs,douyin,jzl"
 ```
 
-## 当前定时试跑入口
+## 定时运行与腾讯云部署
 
-- **Sun Life 团队测试期（2026-12-03 至 2026-12-09，每日 11:00 CST）**：由 Mac mini `launchd` 任务 `com.mikawang.automationhub.sunlife-brief-pilot` 调用 `~/AutomationHub/scheduled/sunlife_brief_pilot.py`（硬日期窗、同日幂等锁、失败仅告警主理人）。
+- **腾讯云正式方案（Sun Life）**：见 `docs/tencent_cloud_adaptive_brief_deploy.md` 与 `deploy/systemd/adaptive-brief@.{service,timer}`。采用单 `systemd.timer`（每日 `10:30` CST）+ `--edition auto`：常规日更仅跑免费 `web_search`（~¥0.09/期），每月第 1 个周一自动切换为 `monthly_xhs`（`web_search` + 经同机 `social-fetch-mcp` 的 `justone_xhs`）并替代当日日更。
+- **Mac mini 一周团队试跑（2026-12-03 至 2026-12-09）**：已完成 7 期验证并卸载归档。

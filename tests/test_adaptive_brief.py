@@ -691,3 +691,315 @@ def test_social_fetch_toolbox_item_account_raw_catalog_guide(tmp_path: Path, cap
         rc = social_fetch.main(["raw", "justone", "/api/weibo/hot-search/v1", "-o", str(raw_dir)])
     assert rc == 0
     assert (raw_dir / "raw.json").is_file() and (raw_dir / "run_log.json").is_file()
+
+
+def test_publish_evidence_page_local_mode_atomic_write(tmp_path: Path):
+    status_env = tmp_path / "status-push.env"
+    local_root = tmp_path / "automation-status"
+    status_env.write_text(
+        "\n".join(
+            [
+                "STATUS_PUSH_MODE=local",
+                f"STATUS_PUSH_LOCAL_DIR={local_root}",
+                "STATUS_PUSH_PATH=/ops-test-path",
+                "BRIEF_PUBLIC_ORIGIN=https://mika.wang",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    class _FakeResp:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    seen_urls: list[str] = []
+
+    def _fake_urlopen(req, timeout=15):
+        seen_urls.append(req.full_url)
+        return _FakeResp()
+
+    with (
+        patch.object(delivery, "STATUS_PUSH_ENV", status_env),
+        patch.object(delivery.subprocess, "run", side_effect=AssertionError("local mode must not invoke ssh")),
+        patch.object(delivery.urllib.request, "urlopen", side_effect=_fake_urlopen),
+    ):
+        url, tok = delivery.publish_evidence_page("<html>ok</html>", token="sunlife-20261214-abc")
+
+    assert tok == "sunlife-20261214-abc"
+    assert url == "https://mika.wang/ops-test-path/briefs/sunlife-20261214-abc.html"
+    assert seen_urls == [url]
+    written = local_root / "briefs" / "sunlife-20261214-abc.html"
+    assert written.is_file()
+    assert written.read_text(encoding="utf-8") == "<html>ok</html>"
+
+
+def test_mail_creds_explicit_hosts_and_bounded_imap_poll(tmp_path: Path):
+    # 1. mailer.env without explicit SMTP/IMAP hosts must fail loudly (never silently hit blocked Gmail)
+    bad_env = tmp_path / "bad_mailer.env"
+    bad_env.write_text("MAILER_USER=bot@foxmail.com\nMAILER_PASSWORD=secret\n", encoding="utf-8")
+    with patch.object(delivery, "MAILER_ENV", bad_env), patch.dict("os.environ", {}, clear=False):
+        try:
+            delivery._load_mail_creds()
+            assert False, "expected RuntimeError when MAILER_SMTP_HOST/IMAP_HOST missing"
+        except RuntimeError as exc:
+            assert "MAILER_SMTP_HOST" in str(exc)
+
+    # 2. Valid Foxmail mailer.env loads cleanly and infers foxmail.com Message-ID domain
+    good_env = tmp_path / "mailer.env"
+    good_env.write_text(
+        "\n".join(
+            [
+                "MAILER_USER=wyq030303@foxmail.com",
+                "MAILER_PASSWORD=authcode",
+                "MAILER_SMTP_HOST=smtp.qq.com",
+                "MAILER_SMTP_PORT=465",
+                "MAILER_IMAP_HOST=imap.qq.com",
+                "MAILER_IMAP_PORT=993",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    with patch.object(delivery, "MAILER_ENV", good_env):
+        creds = delivery._load_mail_creds()
+    assert creds["smtp_host"] == "smtp.qq.com"
+    assert creds["imap_host"] == "imap.qq.com"
+    assert creds["message_id_domain"] == "foxmail.com"
+
+    # 3. Bounded IMAP SINCE search + header peek only fetches full body for matched edition reply
+    pdir = tmp_path / "sunlife"
+    prof = _sample_profile()
+    prof["editions"] = {
+        "monthly_xhs": {
+            "subject_prefix": "Sun Life · 小红书月度专题",
+            "connectors_only": ["web_search", "justone_xhs"],
+        }
+    }
+    models.save_profile(pdir, prof)
+
+    search_calls: list[tuple] = []
+    fetch_calls: list[tuple[bytes, str]] = []
+
+    raw_unmatched_hdr = (
+        b"Message-ID: <noise@other.com>\r\n"
+        b"From: newsletter@other.com\r\n"
+        b"Subject: Unrelated Promo\r\n\r\n"
+    )
+    raw_matched_hdr = (
+        "Message-ID: <reply-1@example.com>\r\n"
+        "From: Planner <planner@example.com>\r\n"
+        "Subject: Re: Sun Life · 小红书月度专题｜核心观点\r\n\r\n"
+    ).encode("utf-8")
+    raw_matched_full = (
+        "Message-ID: <reply-1@example.com>\r\n"
+        "From: Planner <planner@example.com>\r\n"
+        "Subject: Re: Sun Life · 小红书月度专题｜核心观点\r\n"
+        "Content-Type: text/plain; charset=utf-8\r\n\r\n"
+        "建议下月加看大湾区高净值教育金话题。\r\n"
+    ).encode("utf-8")
+
+    class _FakeIMAP:
+        def __init__(self, host, port, timeout=20):
+            self.host = host
+            self.port = port
+
+        def login(self, user, pw):
+            return "OK", [b"logged in"]
+
+        def select(self, mailbox, readonly=True):
+            return "OK", [b"500"]
+
+        def search(self, charset, *criteria):
+            search_calls.append(criteria)
+            assert "ALL" not in criteria
+            return "OK", [b"498 499"]
+
+        def fetch(self, num, spec):
+            fetch_calls.append((num, spec))
+            if "HEADER.FIELDS" in spec:
+                return "OK", [(b"hdr", raw_matched_hdr if num == b"499" else raw_unmatched_hdr)]
+            return "OK", [(b"body", raw_matched_full)]
+
+        def logout(self):
+            return "BYE", [b""]
+
+    with (
+        patch.object(delivery, "_load_mail_creds", return_value=creds),
+        patch.object(delivery.imaplib, "IMAP4_SSL", _FakeIMAP),
+    ):
+        res = delivery.poll_imap_replies(pdir, lookback_days=14)
+
+    assert res["status"] == "ok"
+    assert res["scanned"] == 2
+    assert res["matched"] == 1
+    assert search_calls and search_calls[0][0] == "SINCE"
+    # Unmatched email (498) must NOT trigger full body fetch
+    assert (b"498", "(BODY.PEEK[])") not in fetch_calls
+    assert (b"499", "(BODY.PEEK[])") in fetch_calls
+    assert res["results"][0]["status"] == "queued_team_suggestion"
+
+
+def test_edition_auto_schedule_and_paid_connector_isolation():
+    import datetime as dt
+
+    prof = _sample_profile()
+    prof["default_edition"] = "daily"
+    prof["schedule"] = {
+        "default_edition": "daily",
+        "monthly_first_monday_edition": "monthly_xhs",
+    }
+    prof["collection"] = {
+        "mode": "local",
+        "mcp": {"url": "http://127.0.0.1:8765/social-fetch-mcp/mcp", "token_env": "SUNLIFE_MCP_TOKEN"},
+    }
+    prof["editions"] = {
+        "daily": {
+            "edition_title": "市场与策略简报",
+            "subject_prefix": "Sun Life · 市场与策略简报",
+            "window_label": "近 14 天公开行业与竞品动态",
+            "collection_mode": "local",
+            "connectors_only": ["web_search"],
+        },
+        "monthly_xhs": {
+            "edition_title": "小红书月度专题",
+            "subject_prefix": "Sun Life · 小红书月度专题",
+            "window_label": "近 30 天小红书真实用户讨论与行业对照",
+            "collection_mode": "mcp",
+            "connectors_only": ["web_search", "justone_xhs"],
+            "edition_focus": "月度小红书专题",
+        },
+    }
+
+    # 2027-01-04 is 1st Monday -> monthly_xhs replaces daily
+    eff_mon, meta_mon = models.resolve_edition_profile(prof, "auto", today=dt.date(2027, 1, 4))
+    assert meta_mon["edition"] == "monthly_xhs"
+    assert meta_mon["edition_title"] == "小红书月度专题"
+    assert eff_mon["collection"]["mode"] == "mcp"
+    assert eff_mon["connectors"]["web_search"]["enabled"] is True
+    assert eff_mon["connectors"]["justone_xhs"]["enabled"] is True
+    assert eff_mon["delivery"]["subject_prefix"] == "Sun Life · 小红书月度专题"
+
+    # 2027-01-05 (Tuesday) and 2027-01-11 (2nd Monday) -> daily free edition only
+    for d in (dt.date(2027, 1, 5), dt.date(2027, 1, 11)):
+        eff_day, meta_day = models.resolve_edition_profile(prof, "auto", today=d)
+        assert meta_day["edition"] == "daily"
+        assert eff_day["collection"]["mode"] == "local"
+        assert eff_day["connectors"]["web_search"]["enabled"] is True
+        assert eff_day["connectors"]["justone_xhs"]["enabled"] is False
+        assert eff_day["delivery"]["subject_prefix"] == "Sun Life · 市场与策略简报"
+
+    # Original profile dict must remain untouched
+    assert prof["connectors"]["justone_xhs"]["enabled"] is True
+
+    # Renderer displays human edition title and never exposes internal edition key
+    brief = models.BriefPackage(
+        project_id="demo",
+        display_name="Demo Brand",
+        issue_id="20270104-r1",
+        round_label="R1",
+        generated_at="2027-01-04T10:30:00+08:00",
+        window_label="近 30 天",
+        scope_line="小红书真实用户观察",
+        profile_rev="20270104-01",
+        adjustment_banner="",
+        executive_summary="总判断",
+        delta_vs_previous="新视角",
+        findings=[],
+        text_facts=[],
+        metric_facts=[],
+        connector_statuses=[],
+        active_guidelines=[],
+        edition="monthly_xhs",
+        edition_title="小红书月度专题",
+    )
+    html_mail = renderer.render_email_html(brief)
+    html_ev = renderer.render_evidence_html(brief)
+    assert "小红书月度专题" in html_mail and "小红书月度专题" in html_ev
+    assert "monthly_xhs" not in html_mail and "monthly_xhs" not in html_ev
+
+
+def test_runner_idempotency_feedback_and_failure_owner_only(tmp_path: Path):
+    import datetime as dt
+    from insightbot.adaptive_brief import runner
+
+    state_root = tmp_path / "projects"
+    pdir = state_root / "sunlife"
+    prof = _sample_profile()
+    prof["project_id"] = "sunlife"
+    prof["display_name"] = "Sun Life 香港永明金融"
+    prof["delivery"]["cc"] = ["annie@example.com", "tina@example.com"]
+    prof["schedule"] = {"default_edition": "daily", "monthly_first_monday_edition": "monthly_xhs"}
+    prof["editions"] = {
+        "daily": {"connectors_only": ["web_search"], "collection_mode": "local"},
+        "monthly_xhs": {"connectors_only": ["web_search", "justone_xhs"], "collection_mode": "mcp"},
+    }
+    models.save_profile(pdir, prof)
+    mem = models.load_memory(pdir)
+    mem["team_suggestions"].append({"sender": "planner@example.com", "text": "建议增加教育金讨论"})
+    models.save_memory(pdir, mem)
+
+    owner_alerts: list[dict] = []
+
+    def _fake_owner_notify(**kwargs):
+        owner_alerts.append(kwargs)
+        return "<alert-1@foxmail.com>"
+
+    fake_run_res = {
+        "issue_id": "20270104-r1-ab12",
+        "edition": "monthly_xhs",
+        "profile_rev": "20261202-01",
+        "subject": "Sun Life · 小红书月度专题｜标题",
+        "recipient": "owner@example.com",
+        "cc": ["annie@example.com", "tina@example.com"],
+        "evidence_url": "https://mika.wang/ops-test/briefs/tok.html",
+        "findings_count": 2,
+        "facts_collected": 8,
+        "metrics_collected": 1,
+        "connector_statuses": [],
+        "llm_meta": {"cost": "¥0.01"},
+        "poll_summary": {
+            "matched": 1,
+            "results": [{"status": "queued_team_suggestion", "sender": "planner@example.com"}],
+        },
+    }
+
+    first_monday = dt.date(2027, 1, 4)
+    with (
+        patch.object(runner.brief_cli, "run_issue", return_value=fake_run_res) as mock_run,
+        patch.object(runner.brief_delivery, "send_owner_notification", side_effect=_fake_owner_notify),
+    ):
+        r1 = runner.run_scheduled_project("sunlife", edition="auto", state_root=state_root, today=first_monday)
+        # Same-day second invocation (even if explicitly daily) must skip cleanly
+        r2 = runner.run_scheduled_project("sunlife", edition="daily", state_root=state_root, today=first_monday)
+
+    assert r1["status"] == "verified"
+    assert r1["edition"] == "monthly_xhs"
+    assert r1["feedback_notified_owner"] is True
+    assert r2["status"] == "skipped_existing_run"
+    assert r2["existing_edition"] == "monthly_xhs"
+    assert mock_run.call_count == 1
+    assert len(owner_alerts) == 1
+    assert owner_alerts[0]["recipient"] == "owner@example.com"
+    assert "cc" not in owner_alerts[0]
+
+    # Failure on next day alerts ONLY owner (never CC team)
+    owner_alerts.clear()
+    next_day = dt.date(2027, 1, 5)
+    with (
+        patch.object(runner.brief_cli, "run_issue", side_effect=RuntimeError("DMXAPI timeout")),
+        patch.object(runner.brief_delivery, "send_owner_notification", side_effect=_fake_owner_notify),
+    ):
+        r_fail = runner.run_scheduled_project("sunlife", edition="auto", state_root=state_root, today=next_day)
+
+    assert r_fail["status"] == "failed"
+    assert r_fail["edition"] == "daily"
+    assert len(owner_alerts) == 1
+    assert owner_alerts[0]["recipient"] == "owner@example.com"
+    assert "未抄送团队" in owner_alerts[0]["subject"]
+    assert "DMXAPI timeout" in owner_alerts[0]["body_text"]

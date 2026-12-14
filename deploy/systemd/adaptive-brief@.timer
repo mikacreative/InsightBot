@@ -1,0 +1,11 @@
+[Unit]
+Description=InsightBot Adaptive Brief Daily Schedule at 10:30 CST (%i)
+
+[Timer]
+OnCalendar=*-*-* 10:30:00 Asia/Shanghai
+Persistent=true
+AccuracySec=1min
+Unit=adaptive-brief@%i.service
+
+[Install]
+WantedBy=timers.target

@@ -12,9 +12,16 @@ from zoneinfo import ZoneInfo
 
 from .adhoc import DEFAULT_ADHOC_CONNECTORS, list_connectors_status, run_adhoc
 from .connectors import collect_all
-from .delivery import poll_imap_replies, process_feedback, publish_evidence_page, record_episode, send_brief_email
+from .delivery import (
+    poll_imap_replies,
+    process_feedback,
+    publish_evidence_page,
+    record_episode,
+    send_brief_email,
+    test_mail_connection,
+)
 from .mcp_client import collect_via_mcp
-from .models import load_memory, load_profile, project_dir
+from .models import load_memory, load_profile, project_dir, resolve_edition_profile
 from .renderer import render_email_html, render_email_text, render_evidence_html
 from .synthesizer import synthesize_brief
 
@@ -24,6 +31,7 @@ TZ = ZoneInfo("Asia/Shanghai")
 def run_issue(
     project_id: str,
     *,
+    edition: str | None = None,
     round_label: str | None = None,
     window_label: str | None = None,
     collection_mode: str | None = None,
@@ -31,6 +39,7 @@ def run_issue(
     publish_web: bool = True,
     poll_replies_first: bool = True,
     state_root: Path | None = None,
+    today: dt.date | None = None,
 ) -> dict[str, Any]:
     """Execute one full adaptive briefing round: poll replies -> collect -> synthesize -> publish -> email -> record."""
     pdir = project_dir(project_id, root=state_root)
@@ -41,7 +50,12 @@ def run_issue(
         except Exception as exc:
             poll_summary = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
 
-    profile = load_profile(pdir)
+    raw_profile = load_profile(pdir)
+    profile, ed_meta = resolve_edition_profile(raw_profile, edition, today=today)
+    resolved_edition = ed_meta.get("edition") or ""
+    edition_title = ed_meta.get("edition_title") or ""
+    edition_focus = ed_meta.get("edition_focus") or ""
+
     memory = load_memory(pdir)
     delivery_cfg = profile.get("delivery") or {}
     effective_window = (
@@ -52,8 +66,8 @@ def run_issue(
     episodes = memory.get("episodes") or []
     r_num = len(episodes) + 1
     r_label = round_label or f"R{r_num}"
-    today = dt.datetime.now(TZ).strftime("%Y%m%d")
-    issue_id = f"{today}-{r_label.lower()}-{secrets.token_hex(2)}"
+    today_ymd = (today or dt.datetime.now(TZ).date()).strftime("%Y%m%d")
+    issue_id = f"{today_ymd}-{r_label.lower()}-{secrets.token_hex(2)}"
 
     # Collect previously cited URLs so connectors prioritize fresh evidence
     exclude_urls: set[str] = set()
@@ -79,6 +93,9 @@ def run_issue(
         round_label=r_label,
         window_label=effective_window,
         adjustment_banner=adjustment_banner,
+        edition=resolved_edition,
+        edition_title=edition_title,
+        edition_focus=edition_focus,
     )
 
     # Render back-layer read-only evidence page and publish
@@ -88,7 +105,7 @@ def run_issue(
     (out_dir / "evidence.html").write_text(evidence_html, encoding="utf-8")
 
     if publish_web and (profile.get("delivery") or {}).get("publish_readonly_web", True):
-        token = f"{project_id}-{today}-{secrets.token_urlsafe(8)}"
+        token = f"{project_id}-{today_ymd}-{secrets.token_urlsafe(8)}"
         url, tok = publish_evidence_page(evidence_html, token=token)
         brief.evidence_url = url
         brief.evidence_token = tok
@@ -104,6 +121,7 @@ def run_issue(
     # Backend ops/run telemetry kept strictly separate from reader-facing HTML
     run_log = {
         "issue_id": issue_id,
+        "edition": resolved_edition,
         "round_label": r_label,
         "generated_at": brief.generated_at,
         "profile_rev": brief.profile_rev,
@@ -120,7 +138,7 @@ def run_issue(
 
     recipient = str(delivery_cfg.get("recipient") or "mika.wang@yggbi.com")
     cc = [str(e).strip() for e in (delivery_cfg.get("cc") or []) if str(e).strip()]
-    prefix = str(delivery_cfg.get("subject_prefix") or f"{brief.display_name} · 市场与策略简报")
+    prefix = str(delivery_cfg.get("subject_prefix") or f"{brief.display_name} · {edition_title or '市场与策略简报'}")
     raw_hl = brief.findings[0].headline if brief.findings else "本期核心观察"
     headline_hint = raw_hl if len(raw_hl) <= 34 else (raw_hl[:33] + "…")
     subject = f"{prefix}｜{headline_hint}"
@@ -138,6 +156,7 @@ def run_issue(
     ep = record_episode(pdir, brief, message_id=msg_id, subject=subject)
     return {
         "issue_id": issue_id,
+        "edition": resolved_edition,
         "round_label": r_label,
         "profile_rev": brief.profile_rev,
         "subject": subject,
@@ -165,15 +184,34 @@ def main(argv: list[str] | None = None) -> int:
 
     p_run = sub.add_parser("run", help="Run one full briefing round")
     p_run.add_argument("--project", required=True)
+    p_run.add_argument("--edition", default=None, help="Edition key (e.g. daily, monthly_xhs, or auto)")
     p_run.add_argument("--round-label", default=None)
     p_run.add_argument("--window", default=None)
     p_run.add_argument("--collection-mode", choices=["local", "mcp"], default=None, help="Override profile collection.mode")
     p_run.add_argument("--dry-run", action="store_true", help="Skip SMTP email send")
-    p_run.add_argument("--no-publish", action="store_true", help="Skip static HTML SSH publish")
+    p_run.add_argument("--no-publish", action="store_true", help="Skip static HTML publish")
     p_run.add_argument("--no-poll", action="store_true", help="Skip IMAP reply poll before run")
+
+    p_sched = sub.add_parser(
+        "run-scheduled",
+        help="Production scheduled entrypoint with flock, same-day idempotency, preflight check, and owner alerts",
+    )
+    p_sched.add_argument("--project", required=True)
+    p_sched.add_argument("--edition", default="auto", help="Edition key or 'auto' (default: auto)")
+    p_sched.add_argument("--check", action="store_true", help="Zero-cost preflight check without running connectors")
+    p_sched.add_argument("--force", action="store_true", help="Bypass same-day idempotency guard")
+    p_sched.add_argument("--dry-run", action="store_true", help="Run full pipeline without sending email or writing receipts")
+    p_sched.add_argument("--no-publish", action="store_true", help="Skip static HTML publish")
+    p_sched.add_argument("--no-poll", action="store_true", help="Skip IMAP reply poll before run")
+
+    p_mail = sub.add_parser("mail-test", help="Verify domestic SMTP + bounded IMAP connectivity")
+    p_mail.add_argument("--to", required=True, help="Owner email address to receive the test email")
+    p_mail.add_argument("--no-send", action="store_true", help="Verify SMTP/IMAP login only without sending an email")
+    p_mail.add_argument("--lookback-days", type=int, default=7, help="IMAP SINCE lookback window in days")
 
     p_poll = sub.add_parser("poll-feedback", help="Poll IMAP inbox for email replies")
     p_poll.add_argument("--project", required=True)
+    p_poll.add_argument("--lookback-days", type=int, default=14)
 
     p_fb = sub.add_parser("apply-feedback", help="Feed a reply text directly into the feedback reconciler")
     p_fb.add_argument("--project", required=True)
@@ -224,6 +262,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "run":
         res = run_issue(
             args.project,
+            edition=args.edition,
             round_label=args.round_label,
             window_label=args.window,
             collection_mode=args.collection_mode,
@@ -233,8 +272,33 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
+    if args.cmd == "run-scheduled":
+        from .runner import preflight_check, run_scheduled_project
+
+        if args.check:
+            res = preflight_check(args.project, edition=args.edition)
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0 if res.get("ok") else 1
+        res = run_scheduled_project(
+            args.project,
+            edition=args.edition,
+            force=args.force,
+            dry_run=args.dry_run,
+            no_publish=args.no_publish,
+            no_poll=args.no_poll,
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 1 if res.get("status") == "failed" else 0
+    if args.cmd == "mail-test":
+        res = test_mail_connection(
+            args.to,
+            send_test=not args.no_send,
+            lookback_days=args.lookback_days,
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
     if args.cmd == "poll-feedback":
-        res = poll_imap_replies(project_dir(args.project))
+        res = poll_imap_replies(project_dir(args.project), lookback_days=args.lookback_days)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
     if args.cmd == "apply-feedback":

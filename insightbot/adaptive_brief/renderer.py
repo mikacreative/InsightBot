@@ -22,6 +22,17 @@ def _esc(val: Any) -> str:
     return html.escape(str(val or ""), quote=True)
 
 
+def _brand_short(brief: BriefPackage) -> str:
+    name = (brief.display_name or brief.project_id or "品牌").strip()
+    if "Sun Life" in name:
+        return "Sun Life"
+    return name
+
+
+def _edition_heading(brief: BriefPackage) -> str:
+    return (brief.edition_title or "市场与策略简报").strip()
+
+
 def _render_visual_email(v: VisualSpec | None) -> str:
     """Render 100% email-client-safe visual block (pure inline HTML/CSS tables & bars)."""
     if not v:
@@ -216,7 +227,7 @@ def render_email_html(brief: BriefPackage, *, internal_mode: bool = True) -> str
             )
             + visual_html
             + f"<div style='margin:12px 0 8px;padding:11px 14px;background:#fffbeb;border-left:3px solid #d99b00;border-radius:0 6px 6px 0;font-size:13px;line-height:1.65;color:#1e293b;'>"
-            f"<strong style='color:#92400e;'>对 Sun Life 启示：</strong>{_esc(f.brand_relevance)}</div>"
+            f"<strong style='color:#92400e;'>对 {_esc(_brand_short(brief))} 启示：</strong>{_esc(f.brand_relevance)}</div>"
             + (
                 f"<div style='font-size:12px;line-height:1.55;color:#475569;margin-top:6px;'>"
                 f"<strong>可讨论问题：</strong>{_esc(f.discussion_question)}</div>"
@@ -266,7 +277,7 @@ def render_email_html(brief: BriefPackage, *, internal_mode: bool = True) -> str
       YGGBi Strategy Intelligence &nbsp;·&nbsp; {_esc(brief.generated_at[:10])}
     </div>
     <h1 style="margin:6px 0 8px;font-size:22px;line-height:1.35;color:#0b3b3c;">
-      {_esc(brief.display_name)} · 市场与策略简报
+      {_esc(brief.display_name)} · {_esc(_edition_heading(brief))}
     </h1>
     <div style="font-size:12px;color:#64748b;line-height:1.5;">
       {_esc(brief.scope_line)}
@@ -299,8 +310,9 @@ def render_email_html(brief: BriefPackage, *, internal_mode: bool = True) -> str
 
 
 def render_email_text(brief: BriefPackage) -> str:
+    brand_label = _brand_short(brief)
     lines = [
-        f"{brief.display_name} · 市场与策略简报 ({brief.generated_at[:10]})",
+        f"{brief.display_name} · {_edition_heading(brief)} ({brief.generated_at[:10]})",
         f"{brief.scope_line}",
         "",
     ]
@@ -311,7 +323,7 @@ def render_email_text(brief: BriefPackage) -> str:
             lines.append(f"   - {b}")
         if f.highlight_mechanism:
             lines.append(f"   亮点机制：{f.highlight_mechanism}")
-        lines.append(f"   对 Sun Life 启示：{f.brand_relevance}")
+        lines.append(f"   对 {brand_label} 启示：{f.brand_relevance}")
         lines.append(f"   边界：{f.boundary}\n")
     if brief.evidence_url:
         lines.append(f"完整只读报告页：{brief.evidence_url}\n")
@@ -392,7 +404,7 @@ def render_evidence_html(brief: BriefPackage) -> str:
                 else ""
             )
             + visual_html
-            + f"<div class='callout'><strong>对 Sun Life 启示：</strong>{_esc(f.brand_relevance)}</div>"
+            + f"<div class='callout'><strong>对 {_esc(_brand_short(brief))} 启示：</strong>{_esc(f.brand_relevance)}</div>"
             + f"<div class='meta-grid'>"
             + f"<div><strong>可讨论问题：</strong>{_esc(f.discussion_question or '—')}</div>"
             + f"<div><strong>口径边界：</strong>{_esc(f.boundary)}</div>"
@@ -444,7 +456,7 @@ def render_evidence_html(brief: BriefPackage) -> str:
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex,nofollow,noarchive">
-<title>{_esc(brief.display_name)} · 市场与策略简报 ({_esc(brief.generated_at[:10])})</title>
+<title>{_esc(brief.display_name)} · {_esc(_edition_heading(brief))} ({_esc(brief.generated_at[:10])})</title>
 <style>
 *{{box-sizing:border-box}}
 :root{{--bg:#f4f6f8;--card:#fff;--ink:#0f172a;--muted:#64748b;--line:#e2e8f0;--brand:#0b3b3c;--gold:#d99b00}}
@@ -515,7 +527,7 @@ footer{{text-align:center;font-size:12px;color:var(--muted);margin-top:26px}}
 <main>
   <header>
     <div class="kicker">YGGBi Strategy Intelligence &nbsp;·&nbsp; {_esc(brief.generated_at[:10])}</div>
-    <h1>{_esc(brief.display_name)} · 市场与策略简报</h1>
+    <h1>{_esc(brief.display_name)} · {_esc(_edition_heading(brief))}</h1>
     <div class="meta-row">{_esc(brief.scope_line)}</div>
     <div class="summary-box">
       <div style="font-size:15px;font-weight:600;color:#0f172a;">{_esc(brief.executive_summary)}</div>

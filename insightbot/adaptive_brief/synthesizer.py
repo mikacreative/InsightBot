@@ -257,6 +257,9 @@ def synthesize_brief(
     round_label: str,
     window_label: str,
     adjustment_banner: str = "",
+    edition: str = "",
+    edition_title: str = "",
+    edition_focus: str = "",
 ) -> BriefPackage:
     """Synthesize grounded, visually structured findings and enforce fact_id verification in code."""
     semantic = profile.get("semantic") or {}
@@ -280,16 +283,20 @@ def synthesize_brief(
         "7. 不泄露未公开内部报价、预算或未确认内部名单；前台字段不出现 API、token、爬虫、连接器等技术词汇。"
     )
 
-    prompt = "\n\n".join(
+    prompt_sections = [
+        "## 项目上下文（Semantic）",
+        json.dumps(semantic, ensure_ascii=False, indent=2),
+        "## 当前生效指导准则（必须严格遵守）",
+        json.dumps(
+            {"max_findings": max_findings, "tone": procedural.get("tone"), "guidelines": guidelines},
+            ensure_ascii=False,
+            indent=2,
+        ),
+    ]
+    if edition_focus:
+        prompt_sections.extend(["## 本期专题编辑重心", edition_focus])
+    prompt_sections.extend(
         [
-            "## 项目上下文（Semantic）",
-            json.dumps(semantic, ensure_ascii=False, indent=2),
-            "## 当前生效指导准则（必须严格遵守）",
-            json.dumps(
-                {"max_findings": max_findings, "tone": procedural.get("tone"), "guidelines": guidelines},
-                ensure_ascii=False,
-                indent=2,
-            ),
             "## 本轮刚刚应用的反馈调整",
             adjustment_banner or "（无新反馈调整，按当前 Profile 基线运行）",
             "## 历史期次去重切片（避免重复旧话题）",
@@ -297,6 +304,7 @@ def synthesize_brief(
             _format_facts_for_prompt(text_facts, metric_facts),
         ]
     )
+    prompt = "\n\n".join(prompt_sections)
 
     raw_obj, llm_meta = dmx_llm.call_json(
         prompt,
@@ -360,4 +368,6 @@ def synthesize_brief(
         connector_statuses=connector_statuses,
         active_guidelines=guidelines,
         llm_meta=llm_meta,
+        edition=edition,
+        edition_title=edition_title,
     )
