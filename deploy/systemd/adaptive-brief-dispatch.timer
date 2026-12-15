@@ -1,0 +1,11 @@
+[Unit]
+Description=InsightBot Adaptive Brief Multi-Project Schedule Check (every 5 minutes)
+
+[Timer]
+OnCalendar=*-*-* *:00/5:00 Asia/Shanghai
+Persistent=false
+AccuracySec=30s
+Unit=adaptive-brief-dispatch.service
+
+[Install]
+WantedBy=timers.target

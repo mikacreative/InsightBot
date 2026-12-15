@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+if [ -x "${REPO_DIR}/.venv/bin/python" ]; then
+  PY="${REPO_DIR}/.venv/bin/python"
+elif [ -x "${REPO_DIR}/.venv-signal-desk/bin/python" ]; then
+  PY="${REPO_DIR}/.venv-signal-desk/bin/python"
+else
+  PY="$(command -v python3)"
+fi
+
+export PYTHONPATH="${REPO_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
+export PYTHONUNBUFFERED=1
+exec "${PY}" -m insightbot.control_tower.cli "$@"

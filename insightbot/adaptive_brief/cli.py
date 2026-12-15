@@ -204,6 +204,14 @@ def main(argv: list[str] | None = None) -> int:
     p_sched.add_argument("--no-publish", action="store_true", help="Skip static HTML publish")
     p_sched.add_argument("--no-poll", action="store_true", help="Skip IMAP reply poll before run")
 
+    p_disp = sub.add_parser(
+        "dispatch",
+        help="Scan all adaptive_brief projects and run any whose profile.yaml schedule is due",
+    )
+    p_disp.add_argument("--catchup-minutes", type=int, default=20, help="Window in minutes after scheduled time (default: 20)")
+    p_disp.add_argument("--dry-run", action="store_true", help="Run due projects without sending email or writing receipts")
+    p_disp.add_argument("--state-root", default=None, help="Override adaptive projects directory")
+
     p_mail = sub.add_parser("mail-test", help="Verify domestic SMTP + bounded IMAP connectivity")
     p_mail.add_argument("--to", required=True, help="Owner email address to receive the test email")
     p_mail.add_argument("--no-send", action="store_true", help="Verify SMTP/IMAP login only without sending an email")
@@ -289,6 +297,17 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 1 if res.get("status") == "failed" else 0
+    if args.cmd == "dispatch":
+        from .runner import dispatch_due_projects
+
+        res = dispatch_due_projects(
+            state_root=Path(args.state_root).expanduser() if args.state_root else None,
+            catchup_minutes=args.catchup_minutes,
+            dry_run=args.dry_run,
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        has_failed = any(item.get("status") == "failed" for item in (res.get("ran") or []))
+        return 1 if has_failed else 0
     if args.cmd == "mail-test":
         res = test_mail_connection(
             args.to,

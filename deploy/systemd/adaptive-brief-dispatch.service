@@ -1,0 +1,16 @@
+[Unit]
+Description=InsightBot Adaptive Brief Multi-Project Schedule Dispatcher
+After=network-online.target social-fetch-mcp.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+WorkingDirectory=/home/ubuntu/insightbot-adaptive
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONPATH=/home/ubuntu/insightbot-adaptive
+Environment=TZ=Asia/Shanghai
+ExecStart=/home/ubuntu/insightbot-adaptive/.venv/bin/python -m insightbot.adaptive_brief dispatch --catchup-minutes 20
+TimeoutStartSec=480
+StandardOutput=journal
+StandardError=journal

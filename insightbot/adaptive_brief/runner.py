@@ -399,3 +399,68 @@ def run_scheduled_project(
             fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
         finally:
             lock_fd.close()
+
+
+def dispatch_due_projects(
+    state_root: Path | None = None,
+    *,
+    now: dt.datetime | None = None,
+    catchup_minutes: int = 20,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Scan all adaptive_brief projects and execute those due under their profile.yaml schedule (zero-sudo)."""
+    cur = (now.astimezone(TZ) if now and now.tzinfo else (now.replace(tzinfo=TZ) if now else dt.datetime.now(TZ)))
+    today_str = cur.date().isoformat()
+    root = state_root or brief_models.DEFAULT_STATE_ROOT
+    ran: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+
+    if not root.is_dir():
+        return {
+            "checked_at": cur.isoformat(timespec="seconds"),
+            "projects_scanned": 0,
+            "ran": ran,
+            "skipped": skipped,
+        }
+
+    for pdir in sorted(p for p in root.iterdir() if p.is_dir() and (p / "profile.yaml").is_file()):
+        pid = pdir.name
+        try:
+            profile = brief_models.load_profile(pdir)
+        except Exception as exc:
+            skipped.append({"project_id": pid, "reason": f"invalid_profile: {type(exc).__name__}: {exc}"})
+            continue
+
+        prev = _read_json(pdir / "receipts" / "latest.json")
+        if not dry_run and prev.get("date") == today_str and prev.get("status") == "verified":
+            skipped.append({"project_id": pid, "reason": "already_verified_today", "issue_id": prev.get("issue_id")})
+            continue
+
+        due, reason = brief_models.is_schedule_due(profile, now=cur, catchup_minutes=catchup_minutes)
+        if not due:
+            skipped.append({"project_id": pid, "reason": reason})
+            continue
+
+        res = run_scheduled_project(
+            pid,
+            edition="auto",
+            dry_run=dry_run,
+            state_root=root,
+            today=cur.date(),
+        )
+        ran.append(
+            {
+                "project_id": pid,
+                "edition": res.get("edition"),
+                "status": res.get("status"),
+                "issue_id": res.get("issue_id"),
+                "error": res.get("error"),
+            }
+        )
+
+    return {
+        "checked_at": cur.isoformat(timespec="seconds"),
+        "projects_scanned": len(ran) + len(skipped),
+        "ran": ran,
+        "skipped": skipped,
+    }

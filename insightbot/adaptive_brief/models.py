@@ -289,6 +289,85 @@ def is_first_monday(day: dt.date) -> bool:
     return day.weekday() == 0 and 1 <= day.day <= 7
 
 
+def parse_schedule_config(profile: dict[str, Any]) -> dict[str, Any]:
+    """Normalize ``profile.schedule`` with safe defaults for zero-sudo Control Tower scheduling."""
+    sched = profile.get("schedule") if isinstance(profile.get("schedule"), dict) else {}
+    enabled = bool(sched.get("enabled", True))
+    try:
+        hour = max(0, min(23, int(sched.get("hour", 10))))
+    except (TypeError, ValueError):
+        hour = 10
+    try:
+        minute = max(0, min(59, int(sched.get("minute", 30))))
+    except (TypeError, ValueError):
+        minute = 30
+    raw_days = sched.get("days_of_week")
+    days: list[int] = []
+    if isinstance(raw_days, list):
+        for item in raw_days:
+            try:
+                val = int(item)
+                if 0 <= val <= 6 and val not in days:
+                    days.append(val)
+            except (TypeError, ValueError):
+                continue
+        days.sort()
+    return {
+        "enabled": enabled,
+        "hour": hour,
+        "minute": minute,
+        "days_of_week": days,
+        "default_edition": str(sched.get("default_edition") or profile.get("default_edition") or "").strip(),
+        "monthly_first_monday_edition": str(sched.get("monthly_first_monday_edition") or "").strip(),
+    }
+
+
+def is_schedule_due(
+    profile: dict[str, Any],
+    now: dt.datetime | None = None,
+    *,
+    catchup_minutes: int = 20,
+) -> tuple[bool, str]:
+    """Return ``(due, reason)`` for a project's normalized schedule in Asia/Shanghai time."""
+    cur = (now.astimezone(TZ) if now and now.tzinfo else (now.replace(tzinfo=TZ) if now else dt.datetime.now(TZ)))
+    cfg = parse_schedule_config(profile)
+    if not cfg["enabled"]:
+        return False, "disabled"
+    if cfg["days_of_week"] and cur.weekday() not in cfg["days_of_week"]:
+        return False, "weekday_mismatch"
+    scheduled_dt = cur.replace(hour=cfg["hour"], minute=cfg["minute"], second=0, microsecond=0)
+    delta_min = (cur - scheduled_dt).total_seconds() / 60.0
+    if 0.0 <= delta_min <= float(max(1, catchup_minutes)):
+        return True, f"due_window({cfg['hour']:02d}:{cfg['minute']:02d})"
+    return False, ("before_window" if delta_min < 0 else "after_window")
+
+
+def compute_next_run(
+    profile: dict[str, Any],
+    now: dt.datetime | None = None,
+    *,
+    already_ran_today: bool = False,
+) -> str:
+    """Compute human-readable next scheduled run timestamp in CST, or empty string if disabled."""
+    cur = (now.astimezone(TZ) if now and now.tzinfo else (now.replace(tzinfo=TZ) if now else dt.datetime.now(TZ)))
+    cfg = parse_schedule_config(profile)
+    if not cfg["enabled"]:
+        return ""
+    for offset in range(0, 15):
+        cand_date = cur.date() + dt.timedelta(days=offset)
+        if offset == 0 and already_ran_today:
+            continue
+        if cfg["days_of_week"] and cand_date.weekday() not in cfg["days_of_week"]:
+            continue
+        cand_dt = dt.datetime(cand_date.year, cand_date.month, cand_date.day, cfg["hour"], cfg["minute"], tzinfo=TZ)
+        if cand_dt <= cur:
+            continue
+        ed = select_scheduled_edition(profile, today=cand_date)
+        suffix = f" ({ed})" if ed else ""
+        return f"{cand_dt.strftime('%Y-%m-%d %H:%M')} CST{suffix}"
+    return ""
+
+
 def select_scheduled_edition(profile: dict[str, Any], today: dt.date | None = None) -> str:
     """Pick the active edition for ``today`` according to ``profile.schedule`` rules.
 
