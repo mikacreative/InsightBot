@@ -41,13 +41,17 @@ SYNTHESIS_SCHEMA: dict[str, Any] = {
             "items": {
                 "type": "object",
                 "properties": {
+                    "section": {
+                        "type": "string",
+                        "description": "归属编辑分栏名称（若项目配置了 sections，必须严格填其中一个分栏名；未配置时可为空字符串）。",
+                    },
                     "source_subject": {
                         "type": "string",
-                        "description": "洞察的真实起点主体或趋势主题（如『友邦 AIA 内地策略』、『高净值家庭传承需求』），不要写成『永明 vs 某品牌』。",
+                        "description": "洞察的真实起点主体或趋势主题（如『友邦 AIA 内地策略』、『不太保险播客』），不要写成『永明 vs 某品牌』。",
                     },
                     "headline": {
                         "type": "string",
-                        "description": "鲜明、克制的一句话标题（不超过28字，完整表达不截断）。",
+                        "description": "鲜明、克制的一句话标题（不超过26字，完整表达不截断）。",
                     },
                     "claim_type": {
                         "type": "string",
@@ -56,23 +60,23 @@ SYNTHESIS_SCHEMA: dict[str, Any] = {
                     "what_happened": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "2-3条极精炼的短句要点（每条不超过48字），客观交代来源品牌做法或趋势/人群事实，禁止大段文字。",
+                        "description": "1-2条极精炼的短句要点（每条不超过44字），客观交代事实或播客核心观点，绝不写密集长段落。",
                     },
                     "highlight_mechanism": {
                         "type": "string",
-                        "description": "1-2句拆解其真正亮点或底层机制（不超过85字）。",
+                        "description": "1句点出核心机制或反常识亮点（不超过55字）。",
                     },
                     "brand_relevance": {
                         "type": "string",
-                        "description": "单列的『对目标品牌的启示』，结合其内地营销/人群/项目机会给具体启发（不超过95字）。",
+                        "description": "单列的『对目标品牌的启示』，1句话落到具体项目/选题/动作（不超过68字）。",
                     },
                     "boundary": {
                         "type": "string",
-                        "description": "一句话样本/时效/适用边界（不超过45字）。",
+                        "description": "一句话样本/时效/适用边界（不超过40字）。",
                     },
                     "discussion_question": {
                         "type": "string",
-                        "description": "1个可直接带入内部策略会的具体问题（不超过42字）。",
+                        "description": "1个可直接带入内部策略会的具体问题（不超过38字）。",
                     },
                     "fact_ids": {
                         "type": "array",
@@ -94,11 +98,11 @@ SYNTHESIS_SCHEMA: dict[str, Any] = {
                     },
                     "visual": {
                         "type": "object",
-                        "description": "为本条洞察配1张结构化图表或矩阵以显著降低文字密度；严禁编造未经事实池证实的数字！无真实可比数字时请用 comparison_matrix 或 timeline_steps。",
+                        "description": "仅对本期最值得视觉化的1-2条重点洞察配图（bar_chart/comparison_matrix/timeline_steps），其余条填 kind='none' 以保持邮件轻量；严禁编造未经事实池证实的数字！",
                         "properties": {
                             "kind": {
                                 "type": "string",
-                                "enum": ["bar_chart", "comparison_matrix", "timeline_steps"],
+                                "enum": ["none", "bar_chart", "comparison_matrix", "timeline_steps"],
                             },
                             "title": {"type": "string"},
                             "subtitle": {"type": "string"},
@@ -145,6 +149,7 @@ SYNTHESIS_SCHEMA: dict[str, Any] = {
                     },
                 },
                 "required": [
+                    "section",
                     "source_subject",
                     "headline",
                     "claim_type",
@@ -264,23 +269,39 @@ def synthesize_brief(
     """Synthesize grounded, visually structured findings and enforce fact_id verification in code."""
     semantic = profile.get("semantic") or {}
     procedural = profile.get("procedural") or {}
-    max_findings = int(procedural.get("max_findings", 3))
+    raw_sections = procedural.get("sections") if isinstance(procedural.get("sections"), list) else []
+    sections_cfg: list[dict[str, Any]] = [
+        {
+            "name": str(s.get("name") or "").strip(),
+            "max_items": max(1, min(4, int(s.get("max_items", 2)))),
+            "focus": str(s.get("focus") or "").strip(),
+        }
+        for s in raw_sections
+        if isinstance(s, dict) and str(s.get("name") or "").strip()
+    ]
+    default_max = sum(s["max_items"] for s in sections_cfg) if sections_cfg else 3
+    max_findings = int(procedural.get("max_findings", default_max))
     guidelines = list(procedural.get("guidelines") or [])
 
+    section_rule = ""
+    if sections_cfg:
+        sec_desc = "；".join(f"『{s['name']}』(上限{s['max_items']}条：{s['focus']})" for s in sections_cfg)
+        section_rule = (
+            f"8. **严格分栏与单栏上限**：每条洞察的 `section` 必须严格填写以下分栏名之一，且每栏不超过上限（无优质新素材时宁缺毋滥，不要凑数）：{sec_desc}。\n"
+        )
+
     instructions = (
-        "你是顶级营销传播公司的策略情报主编。你的读者是公司 GM、策略总监及客户高层，他们极度反感大段密集文字和空洞套话。\n"
-        "请严格依据【项目上下文】、【当前生效指导准则】、【历史去重切片】与【事实池】，交付高扫读性、有清晰视觉结构的情报简报。\n"
+        "你是顶级营销传播公司的策略情报主编。你的读者是公司 GM、策略总监及客户高层，他们每天只有 60 秒扫读邮件，极度反感冗长段落和空洞套话。\n"
+        "请严格依据【项目上下文】、【当前生效指导准则】、【历史去重切片】与【事实池】，交付高信息密度、极易扫读的分栏情报简报。\n"
         "硬性铁律：\n"
-        "1. **从洞察来源本身出发叙事**：先讲清楚来源品牌做了什么、或市场/人群趋势发生了什么，再提炼『亮点机制』，最后单列『对目标品牌的启示』——不要把整条写成『我方 vs 竞品』对比。\n"
-        "2. **文字极致降密**：`what_happened` 只给 2-3 条短句要点（每条 ≤48 字），绝不写密集长段落。\n"
-        "3. **强制视觉化**：每条洞察必须配 1 个结构化 `visual`：\n"
-        "   - 若事实池/统计底表有真实可比数字（如保费增速、占比、互动中位数、规模数据），用 `bar_chart`；\n"
-        "   - 若是案例机制/策略拆解/人群分化，用 `comparison_matrix`（2-4行×3-4列，单元格精简）或 `timeline_steps`（3-4步演化/路径）。\n"
-        "   - **绝不编造任何不存在于事实池的数字**！\n"
-        "4. **严格引用 fact_id**：每条判断必须绑定真实存在的 fact_id，并为每个引用来源写 1 句核心摘录（`source_takeaways`）。\n"
+        "1. **从洞察来源本身出发叙事**：先交代来源品牌/播客/人群发生了什么，再单列『对目标品牌的启示』——不要把整条写成『我方 vs 竞品』对比。\n"
+        "2. **单条极致压缩**：`what_happened` 只给 1-2 条极简短句（每条 ≤44 字），`highlight_mechanism` ≤55 字，`brand_relevance` ≤68 字，让每条在邮件里 15 秒可读完。\n"
+        "3. **克制配图**：仅对本期最有真实数字对比或强结构价值的 **1-2 条头条**配 `bar_chart` / `comparison_matrix` / `timeline_steps`，其余条将 `visual.kind` 设为 `none`；**绝不编造任何不存在于事实池的数字**！\n"
+        "4. **严格引用 fact_id**：每条判断必须绑定真实存在的 fact_id，并为每个引用来源写 1 句核心摘录（`source_takeaways`）。来自播客 Shownotes 的洞察须写清节目名与核心观点。\n"
         "5. **严格避开历史已报旧话题**，除非有实质新增维度或数据。\n"
-        f"6. 产出数量严格不超过 {max_findings} 条。\n"
-        "7. 不泄露未公开内部报价、预算或未确认内部名单；前台字段不出现 API、token、爬虫、连接器等技术词汇。"
+        f"6. 产出总数严格不超过 {max_findings} 条。\n"
+        "7. 不泄露未公开内部报价、预算或未确认内部名单；前台字段不出现 API、token、爬虫、连接器等技术词汇。\n"
+        + section_rule
     )
 
     prompt_sections = [
@@ -288,7 +309,12 @@ def synthesize_brief(
         json.dumps(semantic, ensure_ascii=False, indent=2),
         "## 当前生效指导准则（必须严格遵守）",
         json.dumps(
-            {"max_findings": max_findings, "tone": procedural.get("tone"), "guidelines": guidelines},
+            {
+                "max_findings": max_findings,
+                "tone": procedural.get("tone"),
+                "sections": sections_cfg,
+                "guidelines": guidelines,
+            },
             ensure_ascii=False,
             indent=2,
         ),
@@ -309,31 +335,44 @@ def synthesize_brief(
     raw_obj, llm_meta = dmx_llm.call_json(
         prompt,
         SYNTHESIS_SCHEMA,
-        schema_name="adaptive_brief_synthesis_v2",
+        schema_name="adaptive_brief_synthesis_v3",
         instructions=instructions,
         web_search=False,
         reasoning_effort="low",
-        max_output_tokens=5120,
+        max_output_tokens=6144 if max_findings >= 4 else 5120,
         timeout=180,
     )
 
     valid_ids = {f.fact_id for f in text_facts}
+    section_caps = {s["name"]: s["max_items"] for s in sections_cfg}
+    section_order = [s["name"] for s in sections_cfg]
+    section_counts: dict[str, int] = {}
+
     grounded_findings: list[Finding] = []
-    for i, item in enumerate((raw_obj.get("findings") or [])[:max_findings], start=1):
+    for item in raw_obj.get("findings") or []:
+        if len(grounded_findings) >= max_findings:
+            break
         cited = [fid for fid in (item.get("fact_ids") or []) if fid in valid_ids]
         if not cited:
             continue
+        sec_name = str(item.get("section") or "").strip()
+        if section_caps:
+            if sec_name not in section_caps:
+                sec_name = section_order[0]
+            if section_counts.get(sec_name, 0) >= section_caps[sec_name]:
+                continue
+            section_counts[sec_name] = section_counts.get(sec_name, 0) + 1
         takeaways = {
             str(t.get("fact_id")): str(t.get("one_liner") or "").strip()
             for t in (item.get("source_takeaways") or [])
             if isinstance(t, dict) and str(t.get("fact_id")) in valid_ids
         }
-        bullets = [str(b).strip() for b in (item.get("what_happened") or []) if str(b).strip()][:4]
+        bullets = [str(b).strip() for b in (item.get("what_happened") or []) if str(b).strip()][:3]
         mechanism = str(item.get("highlight_mechanism") or "").strip()
         summary_line = "；".join(bullets[:2]) + (f"（机制：{mechanism}）" if mechanism else "")
         grounded_findings.append(
             Finding(
-                finding_id=f"finding-{i}",
+                finding_id=f"finding-{len(grounded_findings) + 1}",
                 source_subject=str(item.get("source_subject") or "").strip(),
                 headline=str(item.get("headline") or "").strip(),
                 claim_type=str(item.get("claim_type") or "trend"),
@@ -347,8 +386,15 @@ def synthesize_brief(
                 visual=_parse_visual(item.get("visual")),
                 delta_note=str(item.get("delta_note") or "").strip(),
                 judgment=summary_line,
+                section=sec_name,
             )
         )
+
+    if section_order:
+        order_idx = {name: i for i, name in enumerate(section_order)}
+        grounded_findings.sort(key=lambda f: order_idx.get(f.section, 999))
+        for i, f in enumerate(grounded_findings, start=1):
+            f.finding_id = f"finding-{i}"
 
     return BriefPackage(
         project_id=str(profile.get("project_id") or "unknown"),

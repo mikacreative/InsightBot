@@ -709,9 +709,26 @@ function renderAdaptiveSpec(st) {
     <div style="font-size:13px;color:var(--ink)">${esc(g.rule)}</div>
   </div>`).join("");
 
+  const sectionsHtml = (proc.sections || []).length
+    ? `<div style="margin-bottom:12px"><div class="kicker" style="color:var(--ink-mute);margin-bottom:6px">Editorial Sections 分栏结构</div>` +
+      (proc.sections || []).map(sec => `<div class="guide-row" style="border-color:rgba(45,212,191,0.22)">
+        <div class="guide-top"><strong>${esc(sec.name)}</strong><span class="chip chip-teal mono">上限 ${sec.max_items} 条/期</span></div>
+        <div style="font-size:12.5px;color:var(--ink-dim)">${esc(sec.focus || '')}</div>
+      </div>`).join("") + `</div>`
+    : "";
+
   const connsHtml = (st.connectors || []).map(c => {
     const lims = Object.entries(c.limits || {}).map(([k, v]) => `<span class="chip mono">${esc(k)}=${esc(v)}</span>`).join("");
     const qList = [...(c.queries || []), ...(c.keywords || [])];
+    const feedsHtml = (c.feeds || []).length
+      ? `<div class="tbl-wrap" style="margin-top:8px"><table><thead><tr><th>类型</th><th>订阅节目 / 信源</th><th>筛选策略</th><th>Feed URL</th></tr></thead><tbody>` +
+        c.feeds.map(f => `<tr>
+          <td><span class="chip ${f.kind === 'podcast' ? 'chip-amber' : 'chip-blue'} mono">${esc(f.kind)}</span></td>
+          <td><strong>${esc(f.name)}</strong></td>
+          <td>${(f.keywords || []).length ? `<span class="mono" style="font-size:11.5px;color:var(--ink-dim)">关键词过滤 (${f.keywords.length})</span>` : '<span class="chip chip-teal mono">全量收录</span>'}</td>
+          <td class="mono" style="font-size:11px;color:var(--ink-dim);word-break:break-all">${esc(f.url)}</td>
+        </tr>`).join("") + `</tbody></table></div>`
+      : "";
     return `<div class="guide-row">
       <div class="guide-top">
         <strong class="mono" style="color:var(--blue)">${esc(c.name)}</strong>
@@ -719,6 +736,7 @@ function renderAdaptiveSpec(st) {
       </div>
       ${lims ? `<div class="chip-wrap" style="margin:6px 0 8px">${lims}</div>` : ''}
       ${qList.length ? `<div class="prompt-box" style="margin-top:4px">${qList.map((q, i) => `${String(i + 1).padStart(2, '0')}. ${esc(q)}`).join("\n")}</div>` : ''}
+      ${feedsHtml}
     </div>`;
   }).join("");
 
@@ -755,8 +773,9 @@ function renderAdaptiveSpec(st) {
       </div>
 
       <div class="panel" style="margin-bottom:0">
-        <div class="panel-head"><div class="panel-title">02 · Procedural Guidelines 生效准则</div><div class="panel-meta">max_findings=${proc.max_findings || 2}</div></div>
+        <div class="panel-head"><div class="panel-title">02 · Sections & Guidelines 分栏与生效准则</div><div class="panel-meta">max_findings=${proc.max_findings || 2}</div></div>
         <div style="font-size:12.5px;color:var(--ink-dim);margin-bottom:12px"><strong>Tone 语调：</strong>${esc(proc.tone || '—')}</div>
+        ${sectionsHtml}
         ${guidesHtml || '<div style="color:var(--ink-mute)">暂无自定义准则</div>'}
       </div>
     </div>

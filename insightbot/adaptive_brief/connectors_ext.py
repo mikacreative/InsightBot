@@ -665,7 +665,7 @@ class JustOneCommerceConnector:
 # ---------------- 5. Public RSS / Atom Connector (Zero-Cost, Shared with Daily Brief) ----------------
 
 class RssConnector:
-    """Zero-cost RSS/Atom public feed connector (pure stdlib XML parser)."""
+    """Zero-cost RSS/Atom & Podcast Shownotes connector (feedparser + stdlib XML fallback)."""
 
     name = "rss"
 
@@ -678,42 +678,68 @@ class RssConnector:
         if not cfg.get("enabled", False):
             return [], [], ConnectorStatus(self.name, "skipped", note="disabled in profile")
         feeds = list(cfg.get("feeds") or [])
-        max_per_feed = int(cfg.get("max_items_per_feed", 4))
+        default_max_per_feed = int(cfg.get("max_items_per_feed", 4))
+        default_max_age_days = cfg.get("max_age_days")
+        default_max_chars = int(cfg.get("max_content_chars", 1500))
         if not feeds:
             return [], [], ConnectorStatus(self.name, "skipped", note="no feeds configured")
 
         exclude = set(exclude_urls or set())
+        today = dt.datetime.now(TZ).date()
         facts: list[TextFact] = []
         errors: list[str] = []
+        filtered_out = 0
         idx = start_fact_idx
 
         for feed in feeds:
+            if isinstance(feed, dict) and not feed.get("enabled", True):
+                continue
             furl = str(feed.get("url") if isinstance(feed, dict) else feed).strip()
-            fname = str(feed.get("name") if isinstance(feed, dict) else urllib.parse.urlsplit(furl).netloc).strip()
+            raw_name = str(feed.get("name") if isinstance(feed, dict) else urllib.parse.urlsplit(furl).netloc).strip()
+            kind = str(feed.get("kind") or "").strip().lower() if isinstance(feed, dict) else ""
+            fname = f"播客 · 《{raw_name}》" if kind == "podcast" and not raw_name.startswith("播客") else raw_name
+            max_per_feed = int(feed.get("max_items", default_max_per_feed)) if isinstance(feed, dict) else default_max_per_feed
+            age_days = feed.get("max_age_days", default_max_age_days) if isinstance(feed, dict) else default_max_age_days
+            kw_filters = [
+                str(k).strip().lower()
+                for k in (feed.get("keywords") or [] if isinstance(feed, dict) else [])
+                if str(k).strip()
+            ]
             if not furl:
                 continue
             try:
                 req = urllib.request.Request(
                     furl,
-                    headers={"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"},
+                    headers={"User-Agent": "PodcastClient/1.0 (InsightBot RSS Reader)"},
                 )
                 with urllib.request.urlopen(req, timeout=18) as resp:
                     raw = resp.read()
                 parsed_entries: list[tuple[str, str, str, str]] = []
+                scan_cap = max(max_per_feed * 3, 12) if kw_filters else max(max_per_feed * 2, 6)
                 try:
                     import feedparser  # type: ignore
 
                     fp = feedparser.parse(raw)
-                    for e in (fp.entries or [])[:max_per_feed]:
+                    for e in (fp.entries or [])[:scan_cap]:
                         t = _strip_tags(getattr(e, "title", "") or "")
                         lnk = str(getattr(e, "link", "") or "").strip()
-                        sm = _strip_tags(getattr(e, "summary", "") or getattr(e, "description", "") or "")
+                        if not lnk:
+                            encls = getattr(e, "enclosures", None) or []
+                            if encls and isinstance(encls[0], dict):
+                                lnk = str(encls[0].get("href") or "").strip()
+                        content_blocks = e.get("content") if isinstance(e, dict) else getattr(e, "content", None)
+                        encoded_val = ""
+                        if isinstance(content_blocks, list) and content_blocks:
+                            encoded_val = str((content_blocks[0] or {}).get("value") or "")
+                        sum_val = str(getattr(e, "summary", "") or getattr(e, "description", "") or "")
+                        best_raw = encoded_val if len(encoded_val) > len(sum_val) else sum_val
+                        sm = _strip_tags(best_raw)
                         pr = str(getattr(e, "published", "") or getattr(e, "updated", "") or "")
                         parsed_entries.append((t, lnk, sm, pr))
                 except Exception:
                     root = ET.fromstring(raw)
                     entries = root.findall(".//item") or root.findall(".//{http://www.w3.org/2005/Atom}entry")
-                    for ent in entries[:max_per_feed]:
+                    for ent in entries[:scan_cap]:
                         t = _strip_tags(
                             ent.findtext("title") or ent.findtext("{http://www.w3.org/2005/Atom}title") or ""
                         )
@@ -722,12 +748,19 @@ class RssConnector:
                             link_el = ent.find("{http://www.w3.org/2005/Atom}link")
                             if link_el is not None:
                                 lnk = str(link_el.attrib.get("href") or "").strip()
-                        sm = _strip_tags(
-                            ent.findtext("description")
-                            or ent.findtext("{http://www.w3.org/2005/Atom}summary")
-                            or ent.findtext("{http://www.w3.org/2005/Atom}content")
-                            or ""
-                        )
+                        if not lnk:
+                            encl_el = ent.find("enclosure")
+                            if encl_el is not None:
+                                lnk = str(encl_el.attrib.get("url") or "").strip()
+                        cands = [
+                            ent.findtext("{http://purl.org/rss/1.0/modules/content/}encoded") or "",
+                            ent.findtext("{http://www.itunes.com/dtds/podcast-1.0.dtd}summary") or "",
+                            ent.findtext("description") or "",
+                            ent.findtext("{http://www.w3.org/2005/Atom}summary") or "",
+                            ent.findtext("{http://www.w3.org/2005/Atom}content") or "",
+                        ]
+                        best_raw = max(cands, key=len)
+                        sm = _strip_tags(best_raw)
                         pr = (
                             ent.findtext("pubDate")
                             or ent.findtext("{http://www.w3.org/2005/Atom}updated")
@@ -736,7 +769,10 @@ class RssConnector:
                         )
                         parsed_entries.append((t, lnk, sm, pr))
 
+                kept_from_feed = 0
                 for title, link, summary, pub_raw in parsed_entries:
+                    if kept_from_feed >= max_per_feed:
+                        break
                     if not link or link in exclude:
                         continue
                     pub_date = ""
@@ -745,25 +781,43 @@ class RssConnector:
                             pub_date = email.utils.parsedate_to_datetime(pub_raw).astimezone(TZ).strftime("%Y-%m-%d")
                         except Exception:
                             pub_date = pub_raw[:10]
+                    if age_days is not None and pub_date and len(pub_date) == 10:
+                        try:
+                            ep_date = dt.date.fromisoformat(pub_date)
+                            if (today - ep_date).days > int(age_days):
+                                continue
+                        except ValueError:
+                            pass
+                    if kw_filters:
+                        hay = f"{title} {summary}".lower()
+                        if not any(kw in hay for kw in kw_filters):
+                            filtered_out += 1
+                            continue
                     facts.append(
                         TextFact(
                             fact_id=f"F{idx:03d}",
                             connector=self.name,
                             source_name=fname[:50],
                             title=title[:180],
-                            content=summary[:900],
-                            content_level="web_article",
+                            content=summary[:default_max_chars],
+                            content_level="podcast_shownotes" if kind == "podcast" else "web_article",
                             url=link,
                             published_at=pub_date,
-                            query=f"rss:{fname}",
+                            query=f"{kind or 'rss'}:{raw_name}",
                         )
                     )
                     idx += 1
+                    kept_from_feed += 1
             except Exception as exc:
-                errors.append(f"{fname}: {type(exc).__name__}")
+                errors.append(f"{raw_name[:20]}: {type(exc).__name__}")
 
-        status = "ok" if facts and not errors else ("partial" if facts else "failed")
-        return facts, [], ConnectorStatus(self.name, status, len(facts), 0, len(feeds), 0.0, f"{len(feeds)} feeds, {len(facts)} items")
+        status = "ok" if facts and not errors else ("partial" if facts else ("ok" if not errors else "failed"))
+        note = f"{len(feeds)} feeds, {len(facts)} items (zero cost)"
+        if filtered_out:
+            note += f", filtered={filtered_out}"
+        if errors:
+            note += f"; errors: {'; '.join(errors[:2])}"
+        return facts, [], ConnectorStatus(self.name, status, len(facts), 0, len(feeds), 0.0, note)
 
 
 # ---------------- 6. Watch-Recommended Key-Ready Primary & Fallback Vendor Plugins ----------------

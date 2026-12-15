@@ -372,7 +372,7 @@ RECONCILE_SCHEMA: dict[str, Any] = {
         },
         "max_findings": {
             "type": "integer",
-            "description": "单期最多保留条数（1-5）；若反馈未要求改变，保持原值。",
+            "description": "单期最多保留条数（1-8）；若反馈未要求改变，保持原值。",
         },
         "updated_guidelines": {
             "type": "array",
@@ -569,7 +569,7 @@ def process_feedback(
     profile.pop("version", None)
     profile["updated_at"] = now_cst_iso()
     profile.setdefault("procedural", {})
-    profile["procedural"]["max_findings"] = max(1, min(5, int(reconciled["max_findings"])))
+    profile["procedural"]["max_findings"] = max(1, min(8, int(reconciled["max_findings"])))
     profile["procedural"]["guidelines"] = reconciled["updated_guidelines"]
 
     connectors = profile.setdefault("connectors", {})

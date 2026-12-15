@@ -1003,3 +1003,119 @@ def test_runner_idempotency_feedback_and_failure_owner_only(tmp_path: Path):
     assert owner_alerts[0]["recipient"] == "owner@example.com"
     assert "未抄送团队" in owner_alerts[0]["subject"]
     assert "DMXAPI timeout" in owner_alerts[0]["body_text"]
+
+
+def test_podcast_rss_shownotes_filter_and_three_section_compact_render():
+    import datetime as dt
+    from insightbot.adaptive_brief import connectors_ext
+
+    today = dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).date()
+    fresh_pub = today.strftime("%a, %d %b %Y 07:00:00 +0800")
+    stale_pub = (today - dt.timedelta(days=45)).strftime("%a, %d %b %Y 07:00:00 +0800")
+
+    rss_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+  <channel>
+    <title>不太保险</title>
+    <item>
+      <title>EP125 大雁养老：家庭财富与养老规划</title>
+      <link>https://example.com/ep125</link>
+      <pubDate>{fresh_pub}</pubDate>
+      <description>简短摘要</description>
+      <content:encoded><![CDATA[<p>00:10 家庭养老三阶段与保险配置边界；08:30 中产家庭的真实焦虑。</p>]]></content:encoded>
+    </item>
+    <item>
+      <title>EP124 明星八卦与闲聊</title>
+      <link>https://example.com/ep124</link>
+      <pubDate>{fresh_pub}</pubDate>
+      <description>完全无关的话题</description>
+    </item>
+    <item>
+      <title>EP100 很久以前的养老话题</title>
+      <link>https://example.com/ep100</link>
+      <pubDate>{stale_pub}</pubDate>
+      <description>超过时效窗口的养老讨论</description>
+    </item>
+  </channel>
+</rss>""".encode("utf-8")
+
+    class _FakeResp:
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def read(self):
+            return rss_xml
+
+    conn = connectors_ext.RssConnector()
+    with patch.object(connectors_ext.urllib.request, "urlopen", return_value=_FakeResp()):
+        facts, _, st = conn.collect(
+            {
+                "enabled": True,
+                "max_age_days": 21,
+                "feeds": [
+                    {"name": "不太保险", "url": "https://proxy.wavpub.com/noninsurance.xml", "kind": "podcast", "keywords": ["养老", "保险"]},
+                ],
+            },
+            1,
+        )
+    assert st.status == "ok"
+    assert len(facts) == 1
+    assert facts[0].source_name == "播客 · 《不太保险》"
+    assert facts[0].content_level == "podcast_shownotes"
+    assert "00:10 家庭养老三阶段" in facts[0].content
+
+    # Test 3-section cap (2 per section) + visual='none' + compact email grouping
+    prof = _sample_profile()
+    prof["procedural"]["max_findings"] = 6
+    prof["procedural"]["sections"] = [
+        {"name": "🏛️ 竞品与行业动态", "max_items": 2, "focus": "竞品动作"},
+        {"name": "🎙️ 人群与播客原声", "max_items": 2, "focus": "播客与家庭需求"},
+        {"name": "🎯 永明机会与选题", "max_items": 2, "focus": "可落地机会"},
+    ]
+
+    def _mk_finding(sec: str, hl: str, vis_kind: str = "none"):
+        return {
+            "section": sec,
+            "source_subject": "不太保险播客",
+            "headline": hl,
+            "claim_type": "audience",
+            "what_happened": ["养老规划需拆成三阶段应对"],
+            "highlight_mechanism": "场景切分降低抽象感",
+            "brand_relevance": "永明可做家庭养老时间线内容",
+            "boundary": "单集对谈",
+            "discussion_question": "如何切入中产家庭？",
+            "fact_ids": ["F001"],
+            "source_takeaways": [{"fact_id": "F001", "one_liner": "养老三阶段拆解"}],
+            "visual": {"kind": vis_kind, "title": "", "subtitle": "", "unit": "", "bars": [], "columns": [], "rows": [], "steps": []},
+            "delta_note": "",
+        }
+
+    # Return 3 items in same section -> 3rd must be capped out deterministically
+    fake_llm_out = {
+        "scope_line": "公开行业与播客观察",
+        "executive_summary": "本期聚焦养老规划与品牌动作。",
+        "delta_vs_previous": "新增播客原声视角。",
+        "findings": [
+            _mk_finding("🏛️ 竞品与行业动态", "竞品动态一"),
+            _mk_finding("🎙️ 人群与播客原声", "播客洞察一"),
+            _mk_finding("🎙️ 人群与播客原声", "播客洞察二"),
+            _mk_finding("🎙️ 人群与播客原声", "播客洞察三（超单栏上限应丢弃）"),
+            _mk_finding("🎯 永明机会与选题", "永明机会一"),
+        ],
+    }
+    with patch.object(synthesizer.dmx_llm, "call_json", return_value=(fake_llm_out, {"cost": "¥0.02"})):
+        brief = synthesizer.synthesize_brief(
+            prof, [], facts, [], [st],
+            issue_id="20261215-r14", round_label="R14", window_label="近14天",
+        )
+    assert len(brief.findings) == 4
+    assert all("超单栏上限" not in f.headline for f in brief.findings)
+    assert all(f.visual is None for f in brief.findings)
+
+    brief.evidence_url = "https://mika.wang/ops-test/briefs/t.html"
+    mail_html = renderer.render_email_html(brief)
+    ev_html = renderer.render_evidence_html(brief)
+    assert "🏛️ 竞品与行业动态" in mail_html and "🎙️ 人群与播客原声" in mail_html and "🎯 永明机会与选题" in mail_html
+    assert "深度拆解与原声 →" in mail_html
+    assert "播客 Shownotes" in ev_html and "00:10 家庭养老三阶段" in ev_html

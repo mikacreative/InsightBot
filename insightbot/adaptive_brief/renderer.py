@@ -170,16 +170,24 @@ def render_email_html(brief: BriefPackage, *, internal_mode: bool = True) -> str
     if False and internal_mode and brief.adjustment_banner:
         banner_html = ""
 
+    has_sections = any(bool(f.section) for f in brief.findings)
+    compact_mode = has_sections or len(brief.findings) >= 3
+    visuals_rendered = 0
+    current_section = None
     findings_blocks: list[str] = []
+
     for idx, f in enumerate(brief.findings, start=1):
+        if has_sections and f.section and f.section != current_section:
+            current_section = f.section
+            findings_blocks.append(
+                "<tr><td style='padding:10px 28px 8px;'>"
+                "<div style='font-size:13px;font-weight:800;color:#0b3b3c;letter-spacing:0.03em;"
+                "padding-bottom:5px;border-bottom:2px solid #0b3b3c;'>"
+                f"{_esc(current_section)}</div></td></tr>"
+            )
+
         label, fg, bg = CLAIM_LABELS.get(f.claim_type, ("观察", "#334155", "#f1f5f9"))
         anchor_url = f"{base_url}#{f.finding_id}" if base_url else ""
-
-        bullets_html = "".join(
-            f"<li style='margin:5px 0;font-size:13.5px;line-height:1.65;color:#1e293b;'>{_esc(b)}</li>"
-            for b in f.what_happened
-        )
-        visual_html = _render_visual_email(f.visual)
 
         src_links = []
         for fid in f.fact_ids[:3]:
@@ -193,15 +201,6 @@ def render_email_html(brief: BriefPackage, *, internal_mode: bool = True) -> str
             )
         src_html = " &nbsp;·&nbsp; ".join(src_links) if src_links else "详见事实页"
 
-        jump_btn = (
-            f"<div style='margin-top:12px;'>"
-            f"<a href='{_esc(anchor_url)}' style='display:inline-block;font-size:12px;font-weight:600;"
-            f"color:#0b3b3c;background:#eef6f6;border:1px solid #cce3e3;padding:6px 12px;"
-            f"border-radius:6px;text-decoration:none;'>查看本条图表拆解与信息源清单 →</a></div>"
-            if anchor_url
-            else ""
-        )
-
         subject_pill = (
             f"<span style='display:inline-block;font-size:11px;font-weight:600;color:#475569;"
             f"background:#f1f5f9;padding:2px 8px;border-radius:999px;'>{_esc(f.source_subject)}</span>"
@@ -209,36 +208,79 @@ def render_email_html(brief: BriefPackage, *, internal_mode: bool = True) -> str
             else ""
         )
 
-        findings_blocks.append(
-            "<tr><td style='padding:0 28px 20px;'>"
-            "<div style='border:1px solid #e2e8f0;border-radius:10px;padding:20px 22px;background:#ffffff;'>"
-            "<div style='margin-bottom:8px;'>"
-            f"<span style='display:inline-block;font-size:11px;font-weight:700;color:{fg};background:{bg};"
-            f"padding:2px 9px;border-radius:999px;margin-right:6px;'>0{idx} · {label}</span>"
-            f"{subject_pill}"
-            "</div>"
-            f"<div style='font-size:17px;font-weight:700;color:#0f172a;line-height:1.4;margin-bottom:10px;'>{_esc(f.headline)}</div>"
-            f"<ul style='margin:0 0 10px 18px;padding:0;'>{bullets_html}</ul>"
-            + (
-                f"<div style='font-size:13px;line-height:1.65;color:#334155;margin:8px 0;'>"
-                f"<strong style='color:#0b3b3c;'>亮点机制：</strong>{_esc(f.highlight_mechanism)}</div>"
-                if f.highlight_mechanism
+        # In compact multi-section mode, render visuals on at most 2 headline findings to keep email airy
+        visual_html = ""
+        if f.visual and (not compact_mode or visuals_rendered < 2):
+            visual_html = _render_visual_email(f.visual)
+            if visual_html:
+                visuals_rendered += 1
+
+        if compact_mode:
+            facts_text = "；".join(b.rstrip("。；") for b in f.what_happened[:2]) + ("。" if f.what_happened else "")
+            deep_link = (
+                f" &nbsp;|&nbsp; <a href='{_esc(anchor_url)}' style='color:#0b3b3c;font-weight:600;text-decoration:none;'>深度拆解与原声 →</a>"
+                if anchor_url
                 else ""
             )
-            + visual_html
-            + f"<div style='margin:12px 0 8px;padding:11px 14px;background:#fffbeb;border-left:3px solid #d99b00;border-radius:0 6px 6px 0;font-size:13px;line-height:1.65;color:#1e293b;'>"
-            f"<strong style='color:#92400e;'>对 {_esc(_brand_short(brief))} 启示：</strong>{_esc(f.brand_relevance)}</div>"
-            + (
-                f"<div style='font-size:12px;line-height:1.55;color:#475569;margin-top:6px;'>"
-                f"<strong>可讨论问题：</strong>{_esc(f.discussion_question)}</div>"
-                if f.discussion_question
+            findings_blocks.append(
+                "<tr><td style='padding:0 28px 12px;'>"
+                "<div style='border:1px solid #e2e8f0;border-radius:9px;padding:14px 16px;background:#ffffff;'>"
+                "<div style='margin-bottom:6px;'>"
+                f"<span style='display:inline-block;font-size:10.5px;font-weight:700;color:{fg};background:{bg};"
+                f"padding:2px 8px;border-radius:999px;margin-right:6px;'>0{idx} · {label}</span>"
+                f"{subject_pill}"
+                "</div>"
+                f"<div style='font-size:15.5px;font-weight:700;color:#0f172a;line-height:1.4;margin-bottom:7px;'>{_esc(f.headline)}</div>"
+                f"<div style='font-size:13px;line-height:1.6;color:#334155;margin-bottom:8px;'>{_esc(facts_text)}</div>"
+                + visual_html
+                + f"<div style='margin:8px 0 6px;padding:8px 12px;background:#fffbeb;border-left:3px solid #d99b00;border-radius:0 6px 6px 0;font-size:12.5px;line-height:1.55;color:#1e293b;'>"
+                f"<strong style='color:#92400e;'>对 {_esc(_brand_short(brief))} 启示：</strong>{_esc(f.brand_relevance)}</div>"
+                + f"<div style='font-size:11.5px;color:#64748b;margin-top:6px;'>出处：{src_html}{deep_link}</div>"
+                + "</div></td></tr>"
+            )
+        else:
+            bullets_html = "".join(
+                f"<li style='margin:5px 0;font-size:13.5px;line-height:1.65;color:#1e293b;'>{_esc(b)}</li>"
+                for b in f.what_happened
+            )
+            jump_btn = (
+                f"<div style='margin-top:12px;'>"
+                f"<a href='{_esc(anchor_url)}' style='display:inline-block;font-size:12px;font-weight:600;"
+                f"color:#0b3b3c;background:#eef6f6;border:1px solid #cce3e3;padding:6px 12px;"
+                f"border-radius:6px;text-decoration:none;'>查看本条图表拆解与信息源清单 →</a></div>"
+                if anchor_url
                 else ""
             )
-            + f"<div style='font-size:11.5px;color:#94a3b8;margin-top:6px;'>口径边界：{_esc(f.boundary)}</div>"
-            + f"<div style='font-size:11.5px;color:#64748b;margin-top:8px;'>信息源：{src_html}</div>"
-            + jump_btn
-            + "</div></td></tr>"
-        )
+            findings_blocks.append(
+                "<tr><td style='padding:0 28px 20px;'>"
+                "<div style='border:1px solid #e2e8f0;border-radius:10px;padding:20px 22px;background:#ffffff;'>"
+                "<div style='margin-bottom:8px;'>"
+                f"<span style='display:inline-block;font-size:11px;font-weight:700;color:{fg};background:{bg};"
+                f"padding:2px 9px;border-radius:999px;margin-right:6px;'>0{idx} · {label}</span>"
+                f"{subject_pill}"
+                "</div>"
+                f"<div style='font-size:17px;font-weight:700;color:#0f172a;line-height:1.4;margin-bottom:10px;'>{_esc(f.headline)}</div>"
+                f"<ul style='margin:0 0 10px 18px;padding:0;'>{bullets_html}</ul>"
+                + (
+                    f"<div style='font-size:13px;line-height:1.65;color:#334155;margin:8px 0;'>"
+                    f"<strong style='color:#0b3b3c;'>亮点机制：</strong>{_esc(f.highlight_mechanism)}</div>"
+                    if f.highlight_mechanism
+                    else ""
+                )
+                + visual_html
+                + f"<div style='margin:12px 0 8px;padding:11px 14px;background:#fffbeb;border-left:3px solid #d99b00;border-radius:0 6px 6px 0;font-size:13px;line-height:1.65;color:#1e293b;'>"
+                f"<strong style='color:#92400e;'>对 {_esc(_brand_short(brief))} 启示：</strong>{_esc(f.brand_relevance)}</div>"
+                + (
+                    f"<div style='font-size:12px;line-height:1.55;color:#475569;margin-top:6px;'>"
+                    f"<strong>可讨论问题：</strong>{_esc(f.discussion_question)}</div>"
+                    if f.discussion_question
+                    else ""
+                )
+                + f"<div style='font-size:11.5px;color:#94a3b8;margin-top:6px;'>口径边界：{_esc(f.boundary)}</div>"
+                + f"<div style='font-size:11.5px;color:#64748b;margin-top:8px;'>信息源：{src_html}</div>"
+                + jump_btn
+                + "</div></td></tr>"
+            )
 
     if not findings_blocks:
         findings_blocks.append(
@@ -317,14 +359,15 @@ def render_email_text(brief: BriefPackage) -> str:
         "",
     ]
     lines.append(f"【本期核心判断】{brief.executive_summary}\n")
+    cur_sec = None
     for idx, f in enumerate(brief.findings, start=1):
+        if f.section and f.section != cur_sec:
+            cur_sec = f.section
+            lines.append(f"=== {cur_sec} ===")
         lines.append(f"{idx}. [{f.source_subject}] {f.headline}")
         for b in f.what_happened:
             lines.append(f"   - {b}")
-        if f.highlight_mechanism:
-            lines.append(f"   亮点机制：{f.highlight_mechanism}")
-        lines.append(f"   对 {brand_label} 启示：{f.brand_relevance}")
-        lines.append(f"   边界：{f.boundary}\n")
+        lines.append(f"   对 {brand_label} 启示：{f.brand_relevance}\n")
     if brief.evidence_url:
         lines.append(f"完整只读报告页：{brief.evidence_url}\n")
     lines.append("直接回复本邮件即可调整下期方向。")
@@ -350,13 +393,14 @@ def _render_source_list_and_quotes(f_ids: list[str], takeaways: dict[str, str], 
             f"<div class='src-note'>{_esc(one_liner)}</div>"
             "</li>"
         )
-        # Only expand verbatim social quotes when external link hides comments/body (XHS / Douyin)
-        if tf.connector in ("justone_xhs", "justone_douyin") and (tf.comments or tf.content_level == "full_body"):
+        # Expand verbatim excerpts for social posts (XHS/Douyin) and podcast Shownotes
+        is_podcast = tf.content_level == "podcast_shownotes" or tf.source_name.startswith("播客")
+        if (tf.connector in ("justone_xhs", "justone_douyin") and (tf.comments or tf.content_level == "full_body")) or (is_podcast and tf.content):
             m = tf.metrics or {}
             pill = (
                 f"<span class='pill'>赞 {m.get('likes', 0)} · 藏 {m.get('collects', 0)} · 评 {m.get('comments', 0)}</span>"
                 if m
-                else ""
+                else ("<span class='pill'>播客 Shownotes</span>" if is_podcast else "")
             )
             quote_items = []
             for c in tf.comments[:4]:
@@ -364,7 +408,8 @@ def _render_source_list_and_quotes(f_ids: list[str], takeaways: dict[str, str], 
                     f"<li><strong>{_esc(c.get('author'))}</strong>"
                     f"<span class='muted'>（赞 {int(c.get('likes') or 0)}）</span>：{_esc(c.get('content'))}</li>"
                 )
-            excerpt = tf.content[:220].replace("\n", " ") + ("…" if len(tf.content) > 220 else "")
+            max_len = 360 if is_podcast else 220
+            excerpt = tf.content[:max_len].replace("\n", " ") + ("…" if len(tf.content) > max_len else "")
             social_cards.append(
                 "<div class='quote-card'>"
                 f"<div class='q-head'><strong>{_esc(tf.source_name)}</strong> · "
@@ -376,7 +421,7 @@ def _render_source_list_and_quotes(f_ids: list[str], takeaways: dict[str, str], 
 
     parts: list[str] = []
     if social_cards:
-        parts.append(f"<div class='sub-label'>社媒真实原声摘录</div>{''.join(social_cards)}")
+        parts.append(f"<div class='sub-label'>社媒 / 播客精选原声摘录</div>{''.join(social_cards)}")
     if source_rows:
         parts.append(f"<div class='sub-label'>信息源清单（{len(source_rows)} 条）</div><ul class='src-list'>{''.join(source_rows)}</ul>")
     return "".join(parts)
@@ -387,7 +432,15 @@ def render_evidence_html(brief: BriefPackage) -> str:
     fmap = brief.fact_map()
 
     finding_sections: list[str] = []
+    cur_ev_sec = None
     for idx, f in enumerate(brief.findings, start=1):
+        if f.section and f.section != cur_ev_sec:
+            cur_ev_sec = f.section
+            finding_sections.append(
+                f"<div style='margin:22px 0 10px;padding:6px 12px;border-left:4px solid var(--brand);"
+                f"font-size:15px;font-weight:800;color:var(--brand);background:#eef6f6;border-radius:0 8px 8px 0;'>"
+                f"{_esc(cur_ev_sec)}</div>"
+            )
         label, fg, bg = CLAIM_LABELS.get(f.claim_type, ("观察", "#334155", "#f1f5f9"))
         bullets = "".join(f"<li>{_esc(b)}</li>" for b in f.what_happened)
         visual_html = _render_visual_web(f.visual)

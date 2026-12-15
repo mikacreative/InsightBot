@@ -758,16 +758,30 @@ class AdaptiveBriefAdapter:
         for cname, ccfg in connectors_raw.items():
             if not isinstance(ccfg, dict):
                 continue
+            raw_feeds = ccfg.get("feeds") if isinstance(ccfg.get("feeds"), list) else []
+            feeds_list = [
+                {
+                    "name": str(f.get("name") or f.get("url") or "").strip(),
+                    "url": str(f.get("url") or "").strip(),
+                    "kind": str(f.get("kind") or "rss"),
+                    "enabled": bool(f.get("enabled", True)),
+                    "keywords": [str(k) for k in (f.get("keywords") or []) if str(k).strip()],
+                }
+                if isinstance(f, dict)
+                else {"name": str(f), "url": str(f), "kind": "rss", "enabled": True, "keywords": []}
+                for f in raw_feeds
+            ]
             connectors_full.append(
                 {
                     "name": cname,
                     "enabled_default": bool(ccfg.get("enabled", False)),
                     "queries": [str(q) for q in (ccfg.get("queries") or []) if str(q).strip()],
                     "keywords": [str(k) for k in (ccfg.get("keywords") or []) if str(k).strip()],
+                    "feeds": feeds_list,
                     "limits": {
                         k: v
                         for k, v in ccfg.items()
-                        if k in ("max_queries", "max_fetches", "max_search_calls", "max_detail_calls", "max_comment_calls", "time_filter", "max_budget")
+                        if k in ("max_queries", "max_fetches", "max_search_calls", "max_detail_calls", "max_comment_calls", "time_filter", "max_budget", "max_items_per_feed", "max_age_days")
                     },
                 }
             )
@@ -905,6 +919,15 @@ class AdaptiveBriefAdapter:
                 "procedural": {
                     "max_findings": int(proc.get("max_findings", 2)),
                     "tone": str(proc.get("tone") or ""),
+                    "sections": [
+                        {
+                            "name": str(s.get("name") or ""),
+                            "max_items": int(s.get("max_items", 2)),
+                            "focus": str(s.get("focus") or ""),
+                        }
+                        for s in (proc.get("sections") or [])
+                        if isinstance(s, dict) and s.get("name")
+                    ],
                     "guidelines": guidelines_full,
                 },
                 "editions": editions_full,

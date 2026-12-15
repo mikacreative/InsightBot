@@ -103,6 +103,7 @@ class Finding:
     delta_note: str = ""
     # Backward-compatible convenience field for episodic summaries
     judgment: str = ""
+    section: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -481,7 +482,7 @@ def resolve_edition_profile(
 
     # 4. Procedural overrides (e.g. max_findings)
     if ed_cfg.get("max_findings") is not None:
-        eff.setdefault("procedural", {})["max_findings"] = max(1, min(5, int(ed_cfg["max_findings"])))
+        eff.setdefault("procedural", {})["max_findings"] = max(1, min(8, int(ed_cfg["max_findings"])))
 
     edition_title = str(
         ed_cfg.get("edition_title")
