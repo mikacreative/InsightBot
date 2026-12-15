@@ -102,6 +102,7 @@ class TaskSummary:
     cost_30d_cny: float | None = None
     last_error: str = ""
     capabilities: list[str] = field(default_factory=list)
+    sparkline: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -220,6 +221,44 @@ class EditorialRssAdapter:
             return f"{self.cfg.base_path}/app/static/screen/{task_id}.html"
         return ""
 
+    def _run_duration_s(self, r: dict[str, Any]) -> float | None:
+        raw = r.get("duration_seconds") if r.get("duration_seconds") is not None else r.get("duration_s")
+        if raw is not None:
+            try:
+                return round(float(raw), 1)
+            except (TypeError, ValueError):
+                pass
+        s_raw, e_raw = str(r.get("started_at") or ""), str(r.get("ended_at") or "")
+        if s_raw and e_raw:
+            try:
+                return round(max(0.0, (dt.datetime.fromisoformat(e_raw) - dt.datetime.fromisoformat(s_raw)).total_seconds()), 1)
+            except Exception:
+                return None
+        return None
+
+    def _load_feed_health_map(self) -> dict[str, dict[str, Any]]:
+        p = self.cfg.bot_dir / "data" / "feed_health_cache.json"
+        if not p.is_file():
+            return {}
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+        out: dict[str, dict[str, Any]] = {}
+        cats = raw.get("categories") if isinstance(raw, dict) else None
+        if isinstance(cats, dict):
+            for items in cats.values():
+                if not isinstance(items, list):
+                    continue
+                for it in items:
+                    if isinstance(it, dict) and it.get("url"):
+                        out[str(it["url"]).strip()] = {
+                            "status": str(it.get("status") or ""),
+                            "entry_count": it.get("entry_count"),
+                            "error": str(it.get("error") or ""),
+                        }
+        return out
+
     def list_tasks(self, now: dt.datetime | None = None) -> list[TaskSummary]:
         cur = now or _now_cst()
         payload = self._load_tasks_payload()
@@ -237,17 +276,13 @@ class EditorialRssAdapter:
             days = [int(dow)] if dow is not None and str(dow).strip() != "" else []
             sched_text = f"{_format_days_cn(days)} {hour:02d}:{minute:02d}"
 
-            runs = self._load_runs(tid, limit=1)
+            runs = self._load_runs(tid, limit=14)
             latest = runs[0] if runs else None
             if latest:
                 ok = bool(latest.get("ok"))
                 last_status = "verified" if ok else "failed"
                 last_run_at = str(latest.get("started_at") or "")
-                last_dur = latest.get("duration_seconds") or latest.get("duration_s")
-                try:
-                    last_duration_s = round(float(last_dur), 1) if last_dur is not None else None
-                except (TypeError, ValueError):
-                    last_duration_s = None
+                last_duration_s = self._run_duration_s(latest)
                 sel = latest.get("selected_count")
                 cand = latest.get("candidate_count")
                 latest_headline = (
@@ -265,6 +300,16 @@ class EditorialRssAdapter:
 
             if not enabled and last_status != "failed":
                 last_status = "paused"
+
+            spark = [
+                {
+                    "label": str(r.get("started_at") or "")[5:10],
+                    "value": int(r.get("selected_count") or 0),
+                    "secondary": int(r.get("candidate_count") or 0),
+                    "status": "verified" if r.get("ok") else "failed",
+                }
+                for r in reversed(runs[:12])
+            ]
 
             ch_ids = [str(c) for c in (tdef.get("channels") or [])]
             delivery_summary = "、".join(ch_labels.get(c, c) for c in ch_ids) or "未绑定频道"
@@ -291,6 +336,7 @@ class EditorialRssAdapter:
                     cost_30d_cny=None,
                     last_error=last_error,
                     capabilities=["toggle", "schedule", "run_now"],
+                    sparkline=spark,
                 )
             )
         return out
@@ -301,56 +347,126 @@ class EditorialRssAdapter:
         if not isinstance(tdef, dict):
             return None
         ch_labels = self._load_channel_labels()
+        health_map = self._load_feed_health_map()
         sources = tdef.get("sources") if isinstance(tdef.get("sources"), dict) else {}
-        rss_list = sources.get("rss") if isinstance(sources.get("rss"), list) else []
-        rss_names: list[str] = []
-        for item in rss_list:
+        rss_raw = sources.get("rss") if isinstance(sources.get("rss"), list) else []
+        rss_entries: list[dict[str, Any]] = []
+        for item in rss_raw:
             if isinstance(item, dict):
-                if item.get("enabled", True):
-                    rss_names.append(str(item.get("name") or item.get("url") or "").strip())
+                raw_url = str(item.get("url") or "").strip()
+                clean_url = raw_url.split(" #", 1)[0].strip()
+                inline_name = raw_url.split(" #", 1)[1].strip() if " #" in raw_url else ""
+                name = str(item.get("name") or inline_name or clean_url).strip()
+                hints = [str(h) for h in (item.get("section_hints") or item.get("tags") or []) if str(h).strip()]
+                hinfo = health_map.get(clean_url, {})
+                rss_entries.append(
+                    {
+                        "name": name,
+                        "url": clean_url,
+                        "enabled": bool(item.get("enabled", True)),
+                        "section_hints": hints,
+                        "health_status": hinfo.get("status", ""),
+                        "entry_count": hinfo.get("entry_count"),
+                    }
+                )
             elif str(item).strip():
-                rss_names.append(str(item).strip())
+                clean_url = str(item).strip().split(" #", 1)[0].strip()
+                rss_entries.append(
+                    {"name": clean_url, "url": clean_url, "enabled": True, "section_hints": [], "health_status": "", "entry_count": None}
+                )
+
+        search_cfg = sources.get("search") if isinstance(sources.get("search"), dict) else (tdef.get("search") if isinstance(tdef.get("search"), dict) else {})
+        search_queries: list[dict[str, Any]] = []
+        for q in (search_cfg.get("queries") or []):
+            if isinstance(q, dict):
+                search_queries.append(
+                    {
+                        "keywords": str(q.get("keywords") or "").strip(),
+                        "section_hints": [str(h) for h in (q.get("section_hints") or []) if str(h).strip()],
+                        "max_results": q.get("max_results"),
+                    }
+                )
+            elif str(q).strip():
+                search_queries.append({"keywords": str(q).strip(), "section_hints": [], "max_results": None})
+
         sections_raw = tdef.get("sections") if isinstance(tdef.get("sections"), dict) else {}
-        sections_view = [
+        sections_full = [
             {
                 "name": sname,
-                "keywords_count": len((sdata or {}).get("keywords") or []) if isinstance(sdata, dict) else 0,
+                "keywords": [str(k) for k in ((sdata or {}).get("keywords") or []) if str(k).strip()] if isinstance(sdata, dict) else [],
+                "source_hints": [str(h) for h in ((sdata or {}).get("source_hints") or []) if str(h).strip()] if isinstance(sdata, dict) else [],
                 "max_items": (sdata or {}).get("max_items") if isinstance(sdata, dict) else None,
+                "prompt": str((sdata or {}).get("prompt") or "").strip() if isinstance(sdata, dict) else "",
             }
             for sname, sdata in sections_raw.items()
         ]
-        runs_raw = self._load_runs(task_id, limit=10)
+
+        runs_raw = self._load_runs(task_id, limit=20)
         is_admin = can_view_admin_ops(user)
-        recent_runs = [
-            {
-                "started_at": str(r.get("started_at") or ""),
-                "status": "verified" if r.get("ok") else "failed",
-                "dry_run": bool(r.get("dry_run")),
-                "duration_s": r.get("duration_seconds") or r.get("duration_s"),
-                "selected_count": r.get("selected_count"),
-                "candidate_count": r.get("candidate_count"),
-                "error": str(r.get("error") or "") if is_admin else "",
-            }
-            for r in runs_raw
-        ]
+        recent_runs = []
+        for r in runs_raw:
+            ch_res = []
+            for cr in (r.get("channel_results") or []):
+                if isinstance(cr, dict):
+                    cid = str(cr.get("channel_id") or "")
+                    ch_res.append(
+                        {
+                            "channel": ch_labels.get(cid, cid),
+                            "ok": bool(cr.get("ok")),
+                            "message_count": cr.get("message_count"),
+                            "format": str(cr.get("message_format") or ""),
+                        }
+                    )
+            recent_runs.append(
+                {
+                    "run_id": str(r.get("run_id") or ""),
+                    "started_at": str(r.get("started_at") or ""),
+                    "ended_at": str(r.get("ended_at") or ""),
+                    "status": "verified" if r.get("ok") else "failed",
+                    "dry_run": bool(r.get("dry_run")),
+                    "duration_s": self._run_duration_s(r),
+                    "selected_count": r.get("selected_count"),
+                    "candidate_count": r.get("candidate_count"),
+                    "channels": ch_res,
+                    "error": str(r.get("error") or "") if is_admin else "",
+                }
+            )
+
+        enabled_rss_names = [e["name"] for e in rss_entries if e["enabled"]]
         return {
+            "detail_kind": "editorial_rss",
             "config_sections": [
                 {
                     "title": "栏目与内容结构",
-                    "items": [
-                        f"{s['name']}（关键词 {s['keywords_count']} 个）" for s in sections_view
-                    ]
-                    or ["未配置栏目"],
+                    "items": [f"{s['name']}（关键词 {len(s['keywords'])} 个）" for s in sections_full] or ["未配置栏目"],
                 },
                 {
-                    "title": f"信源概览（启用 RSS {len(rss_names)} 个）",
-                    "items": rss_names[:12] + ([f"… 其余 {len(rss_names) - 12} 个信源"] if len(rss_names) > 12 else []),
+                    "title": f"信源概览（启用 RSS {len(enabled_rss_names)} / 共 {len(rss_entries)} 个）",
+                    "items": enabled_rss_names[:12] + ([f"… 其余 {len(enabled_rss_names) - 12} 个信源"] if len(enabled_rss_names) > 12 else []),
                 },
                 {
                     "title": "推送渠道（脱敏）",
                     "items": [ch_labels.get(str(c), str(c)) for c in (tdef.get("channels") or [])] or ["未配置"],
                 },
             ],
+            "structured": {
+                "pipeline": str(tdef.get("pipeline") or "editorial"),
+                "pipeline_config": tdef.get("pipeline_config") if isinstance(tdef.get("pipeline_config"), dict) else {},
+                "channels": [ch_labels.get(str(c), str(c)) for c in (tdef.get("channels") or [])],
+                "screen_url": self._screen_url(task_id),
+                "sections": sections_full,
+                "rss_sources": rss_entries,
+                "rss_stats": {
+                    "total": len(rss_entries),
+                    "enabled": len(enabled_rss_names),
+                    "disabled": len(rss_entries) - len(enabled_rss_names),
+                },
+                "search": {
+                    "enabled": bool(search_cfg.get("enabled", False)),
+                    "provider": str(search_cfg.get("provider") or ""),
+                    "queries": search_queries,
+                },
+            },
             "recent_runs": recent_runs,
             "pending_feedback": [],
         }
@@ -449,6 +565,55 @@ class AdaptiveBriefAdapter:
                 items.append({"queue": "pending_feedback", "index": idx, "tag": "外部待审反馈", **entry})
         return items
 
+    def _load_issue_logs_map(self, pdir: Path) -> dict[str, dict[str, Any]]:
+        issues_dir = pdir / "issues"
+        if not issues_dir.is_dir():
+            return {}
+        out: dict[str, dict[str, Any]] = {}
+        for log_file in issues_dir.glob("*/run_log.json"):
+            try:
+                data = json.loads(log_file.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not isinstance(data, dict):
+                continue
+            iid = str(data.get("issue_id") or log_file.parent.name)
+            conn_cost = sum(
+                _parse_cny(cs.get("est_cost_rmb"))
+                for cs in (data.get("connector_statuses") or [])
+                if isinstance(cs, dict)
+            )
+            llm_meta = data.get("llm_meta") if isinstance(data.get("llm_meta"), dict) else {}
+            llm_cost = _parse_cny(llm_meta.get("cost"))
+            out[iid] = {
+                "issue_id": iid,
+                "edition": str(data.get("edition") or ""),
+                "collection_mode": str(data.get("collection_mode") or ""),
+                "generated_at": str(data.get("generated_at") or ""),
+                "profile_rev": str(data.get("profile_rev") or ""),
+                "total_cost_cny": round(conn_cost + llm_cost, 4),
+                "connectors": [
+                    {
+                        "connector": str(cs.get("connector") or ""),
+                        "status": str(cs.get("status") or ""),
+                        "facts_count": int(cs.get("facts_count") or 0),
+                        "api_calls": int(cs.get("api_calls") or 0),
+                        "cost_cny": round(_parse_cny(cs.get("est_cost_rmb")), 4),
+                        "note": str(cs.get("note") or ""),
+                    }
+                    for cs in (data.get("connector_statuses") or [])
+                    if isinstance(cs, dict)
+                ],
+                "llm": {
+                    "model": str(llm_meta.get("model") or ""),
+                    "elapsed_s": llm_meta.get("elapsed_s"),
+                    "prompt_tokens": llm_meta.get("prompt_tokens"),
+                    "completion_tokens": llm_meta.get("completion_tokens"),
+                    "cost_cny": round(llm_cost, 4),
+                },
+            }
+        return out
+
     def list_tasks(self, now: dt.datetime | None = None) -> list[TaskSummary]:
         cur = now or _now_cst()
         today_str = cur.date().isoformat()
@@ -510,6 +675,15 @@ class AdaptiveBriefAdapter:
             sched_text = f"{_format_days_cn(sched['days_of_week'])} {sched['hour']:02d}:{sched['minute']:02d}{ed_hint}"
             delivery_cfg = profile.get("delivery") or {}
             pending = self._pending_items(memory)
+            spark = [
+                {
+                    "label": str(ep.get("date") or "")[5:10],
+                    "value": len(ep.get("covered_topics") or []) or 1,
+                    "secondary": len(ep.get("cited_urls") or []),
+                    "status": "verified",
+                }
+                for ep in episodes[-12:]
+            ]
 
             out.append(
                 TaskSummary(
@@ -541,6 +715,7 @@ class AdaptiveBriefAdapter:
                     cost_30d_cny=self._compute_30d_cost(pdir, cur),
                     last_error=last_error,
                     capabilities=["toggle", "schedule", "feedback_triage", "run_now"],
+                    sparkline=spark,
                 )
             )
         return out
@@ -554,50 +729,146 @@ class AdaptiveBriefAdapter:
         sem = profile.get("semantic") or {}
         proc = profile.get("procedural") or {}
         editions = profile.get("editions") if isinstance(profile.get("editions"), dict) else {}
+        connectors_raw = profile.get("connectors") if isinstance(profile.get("connectors"), dict) else {}
+        collection_raw = profile.get("collection") if isinstance(profile.get("collection"), dict) else {}
         delivery_cfg = profile.get("delivery") or {}
+        issue_logs = self._load_issue_logs_map(pdir)
 
         ed_lines: list[str] = []
+        editions_full: list[dict[str, Any]] = []
         for ed_key, ed_val in editions.items():
             if not isinstance(ed_val, dict):
                 continue
             title = str(ed_val.get("edition_title") or ed_key)
-            conns = ", ".join(ed_val.get("connectors_only") or []) or "默认连接器"
-            ed_lines.append(f"{title}（{ed_key}）：信源 [{conns}]")
+            conns = [str(c) for c in (ed_val.get("connectors_only") or []) if str(c).strip()]
+            ed_lines.append(f"{title}（{ed_key}）：信源 [{', '.join(conns) or '默认连接器'}]")
+            editions_full.append(
+                {
+                    "key": ed_key,
+                    "title": title,
+                    "subject_prefix": str(ed_val.get("subject_prefix") or ""),
+                    "window_label": str(ed_val.get("window_label") or ""),
+                    "collection_mode": str(ed_val.get("collection_mode") or collection_raw.get("mode") or "local"),
+                    "connectors_only": conns,
+                    "edition_focus": str(ed_val.get("edition_focus") or ""),
+                }
+            )
 
-        guidelines = [
-            f"[{g.get('id', '-')}] {g.get('rule', '')}"
+        connectors_full: list[dict[str, Any]] = []
+        for cname, ccfg in connectors_raw.items():
+            if not isinstance(ccfg, dict):
+                continue
+            connectors_full.append(
+                {
+                    "name": cname,
+                    "enabled_default": bool(ccfg.get("enabled", False)),
+                    "queries": [str(q) for q in (ccfg.get("queries") or []) if str(q).strip()],
+                    "keywords": [str(k) for k in (ccfg.get("keywords") or []) if str(k).strip()],
+                    "limits": {
+                        k: v
+                        for k, v in ccfg.items()
+                        if k in ("max_queries", "max_fetches", "max_search_calls", "max_detail_calls", "max_comment_calls", "time_filter", "max_budget")
+                    },
+                }
+            )
+
+        guidelines_full = [
+            {
+                "id": str(g.get("id") or "-"),
+                "rule": str(g.get("rule") or ""),
+                "source": str(g.get("source") or ""),
+                "updated_at": str(g.get("updated_at") or ""),
+            }
             for g in (proc.get("guidelines") or [])
             if isinstance(g, dict) and g.get("rule")
         ]
+        guidelines = [f"[{g['id']}] {g['rule']}" for g in guidelines_full]
 
         is_admin = can_view_admin_ops(user)
+        can_ctrl = can_control_task(user, f"adaptive:{project_id}", project_id)
         if is_admin:
             cc_list = [str(c) for c in (delivery_cfg.get("cc") or []) if str(c).strip()]
             delivery_items = [
                 f"主送：{delivery_cfg.get('recipient') or '未配置'}",
                 f"抄送：{', '.join(cc_list) if cc_list else '无'}",
             ]
+            delivery_structured: dict[str, Any] = {
+                "masked": False,
+                "recipient": str(delivery_cfg.get("recipient") or ""),
+                "cc": cc_list,
+                "trusted_editors": [str(x) for x in (delivery_cfg.get("trusted_editors") or [])],
+                "team_members": [str(x) for x in (delivery_cfg.get("team_members") or [])],
+                "subject_prefix": str(delivery_cfg.get("subject_prefix") or ""),
+                "window_label": str(delivery_cfg.get("window_label") or ""),
+                "publish_readonly_web": bool(delivery_cfg.get("publish_readonly_web", True)),
+            }
         else:
-            delivery_items = [
-                f"投递范围：{mask_recipient_summary(str(delivery_cfg.get('recipient') or ''), delivery_cfg.get('cc'))}"
-            ]
+            masked_summary = mask_recipient_summary(str(delivery_cfg.get("recipient") or ""), delivery_cfg.get("cc"))
+            delivery_items = [f"投递范围：{masked_summary}"]
+            delivery_structured = {
+                "masked": True,
+                "summary": masked_summary,
+                "subject_prefix": str(delivery_cfg.get("subject_prefix") or ""),
+                "window_label": str(delivery_cfg.get("window_label") or ""),
+                "publish_readonly_web": bool(delivery_cfg.get("publish_readonly_web", True)),
+            }
 
-        episodes = list(reversed((memory.get("episodes") or [])[-10:]))
-        recent_runs = [
-            {
+        episodes = list(reversed((memory.get("episodes") or [])[-20:]))
+        recent_runs = []
+        for ep in episodes:
+            iid = str(ep.get("issue_id") or "")
+            ilog = issue_logs.get(iid)
+            run_item: dict[str, Any] = {
+                "issue_id": iid,
                 "started_at": str(ep.get("date") or ""),
                 "status": "verified",
-                "edition": str(ep.get("edition") or ""),
+                "edition": str(ep.get("edition") or (ilog or {}).get("edition") or ""),
                 "subject": str(ep.get("subject") or ""),
                 "artifact_url": str(ep.get("evidence_url") or ""),
                 "topics": ep.get("covered_topics") or [],
+                "cited_count": len(ep.get("cited_urls") or []),
+                "adjustment_applied": str(ep.get("adjustment_applied") or ""),
             }
-            for ep in episodes
-        ]
+            if is_admin and ilog:
+                run_item["cost_cny"] = ilog["total_cost_cny"]
+                run_item["llm"] = ilog["llm"]
+                run_item["connectors"] = ilog["connectors"]
+                run_item["collection_mode"] = ilog["collection_mode"]
+            recent_runs.append(run_item)
 
-        pending_fb = self._pending_items(memory) if can_control_task(user, f"adaptive:{project_id}", project_id) else []
+        pending_fb = self._pending_items(memory) if can_ctrl else []
+        feedback_history = (
+            [
+                {
+                    "applied_at": str(f.get("applied_at") or ""),
+                    "sender": str(f.get("sender") or ""),
+                    "from_rev": str(f.get("from_rev") or ""),
+                    "to_rev": str(f.get("to_rev") or ""),
+                    "change_summary": str(f.get("change_summary") or ""),
+                    "retired_guidelines": f.get("retired_guidelines") or [],
+                }
+                for f in reversed((memory.get("feedback_log") or [])[-12:])
+                if isinstance(f, dict)
+            ]
+            if is_admin
+            else []
+        )
+        revisions_dir = pdir / "revisions"
+        revisions = (
+            sorted((f.stem for f in revisions_dir.glob("*.yaml")), reverse=True)[:15]
+            if (is_admin and revisions_dir.is_dir())
+            else []
+        )
+
+        mcp_cfg = collection_raw.get("mcp") if isinstance(collection_raw.get("mcp"), dict) else {}
+        collection_view = {
+            "default_mode": str(collection_raw.get("mode") or "local"),
+            "mcp_url": str(mcp_cfg.get("url") or "") if is_admin else "",
+            "mcp_per_connector_budget": mcp_cfg.get("per_connector_max_budget") if is_admin else None,
+        }
 
         return {
+            "detail_kind": "adaptive_brief",
             "config_sections": [
                 {
                     "title": "项目定位与竞品范围",
@@ -620,6 +891,29 @@ class AdaptiveBriefAdapter:
                     "items": delivery_items,
                 },
             ],
+            "structured": {
+                "profile_rev": ab_models.current_profile_rev(profile) if is_admin else "",
+                "updated_at": str(profile.get("updated_at") or ""),
+                "semantic": {
+                    "brand": str(sem.get("brand") or ""),
+                    "market": str(sem.get("market") or ""),
+                    "stage": str(sem.get("stage") or ""),
+                    "competitors": [str(c) for c in (sem.get("competitors") or [])],
+                    "core_questions": [str(q) for q in (sem.get("core_questions") or [])],
+                    "boundaries": [str(b) for b in (sem.get("boundaries") or [])],
+                },
+                "procedural": {
+                    "max_findings": int(proc.get("max_findings", 2)),
+                    "tone": str(proc.get("tone") or ""),
+                    "guidelines": guidelines_full,
+                },
+                "editions": editions_full,
+                "connectors": connectors_full,
+                "collection": collection_view,
+                "delivery": delivery_structured,
+                "feedback_log": feedback_history,
+                "revisions": revisions,
+            },
             "recent_runs": recent_runs,
             "pending_feedback": pending_fb,
         }

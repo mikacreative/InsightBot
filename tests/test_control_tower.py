@@ -325,7 +325,12 @@ def test_role_isolation_viewer_operator_admin_and_zero_sudo_mutations(tmp_path: 
     assert ov_v["tasks"][0]["pending_count"] == 0
     # Masked delivery & no raw colleague feedback in detail
     det_v = c_view.get("/insightbot/api/tasks/adaptive:sunlife").json()
+    assert det_v["detail_kind"] == "adaptive_brief"
     assert det_v["pending_feedback"] == []
+    assert det_v["structured"]["delivery"]["masked"] is True
+    assert det_v["structured"]["feedback_log"] == []
+    assert det_v["structured"]["revisions"] == []
+    assert det_v["structured"]["profile_rev"] == ""
     assert "mika.wang@yggbi.com" not in json.dumps(det_v, ensure_ascii=False)
     # Unauthorized task & all write/admin routes blocked
     assert c_view.get("/insightbot/api/tasks/rss:Daily_brief").status_code == 404
@@ -360,9 +365,18 @@ def test_role_isolation_viewer_operator_admin_and_zero_sudo_mutations(tmp_path: 
     assert uids == {"adaptive:sunlife", "rss:Daily_brief", "external:competitor_watch"}
     assert ov_a["kpis"]["cost_30d_cny"] == 0.475
 
-    # RSS channel secrets must NEVER leak
+    # RSS channel secrets must NEVER leak, while full sections & rss_sources are structured
     rss_det = c_adm.get("/insightbot/api/tasks/rss:Daily_brief").json()
+    assert rss_det["detail_kind"] == "editorial_rss"
+    assert rss_det["structured"]["rss_stats"]["total"] == 1
+    assert rss_det["structured"]["sections"][0]["name"] == "💡 营销行业"
     assert "SUPER_SECRET_NEVER_EXPOSE" not in json.dumps(rss_det, ensure_ascii=False)
+
+    # Admin adaptive detail includes full delivery, semantic, guidelines, and run cost
+    ab_det = c_adm.get("/insightbot/api/tasks/adaptive:sunlife").json()
+    assert ab_det["structured"]["delivery"]["masked"] is False
+    assert ab_det["structured"]["delivery"]["recipient"] == "mika.wang@yggbi.com"
+    assert ab_det["recent_runs"][0]["cost_cny"] == 0.055
 
     # Admin toggles & reschedules Daily_brief atomically
     assert c_adm.post("/insightbot/api/tasks/rss:Daily_brief/toggle", headers=CSRF, json={"enabled": False}).status_code == 200
