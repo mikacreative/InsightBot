@@ -44,12 +44,47 @@ body{
 a{color:var(--accent);text-decoration:none}
 a:hover{text-decoration:underline}
 
-/* ---------------- Login Screen ---------------- */
-.login-shell{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px}
+/* ---------------- Public Status Landing & Login Modal ---------------- */
+.pub-shell{min-height:100vh;display:flex;flex-direction:column}
+.pub-nav{
+  border-bottom:1px solid var(--border);background:rgba(9,14,22,0.88);backdrop-filter:blur(14px);
+  position:sticky;top:0;z-index:20;
+}
+.pub-nav-inner{max-width:1120px;margin:0 auto;padding:14px 22px;display:flex;justify-content:space-between;align-items:center;gap:14px;flex-wrap:wrap}
+.pub-main{max-width:1120px;width:100%;margin:0 auto;padding:34px 22px 64px;flex:1}
+.pub-hero{
+  background:linear-gradient(135deg,rgba(14,21,34,0.96),rgba(9,14,22,0.96));
+  border:1px solid var(--border);border-radius:16px;padding:24px 26px;margin-bottom:22px;
+  display:flex;justify-content:space-between;align-items:center;gap:18px;flex-wrap:wrap;
+  position:relative;overflow:hidden;
+}
+.pub-hero::before{content:"";position:absolute;top:0;left:0;right:0;height:2px;background:var(--hero-bar,linear-gradient(90deg,transparent,var(--emerald),transparent))}
+.lamp-dot{width:11px;height:11px;border-radius:999px;display:inline-block;flex-shrink:0}
+.lamp-green{background:#10b981;box-shadow:0 0 12px rgba(16,185,129,0.85)}
+.lamp-yellow{background:#f59e0b;box-shadow:0 0 12px rgba(245,158,11,0.85)}
+.lamp-red{background:#fb7185;box-shadow:0 0 12px rgba(251,113,133,0.9)}
+.lamp-badge{display:inline-flex;align-items:center;gap:7px;font:700 11.5px var(--mono);padding:5px 11px;border-radius:999px;white-space:nowrap}
+.lb-green{background:rgba(16,185,129,0.13);color:#34d399;border:1px solid rgba(16,185,129,0.34)}
+.lb-yellow{background:rgba(245,158,11,0.14);color:#fbbf24;border:1px solid rgba(245,158,11,0.35)}
+.lb-red{background:rgba(244,63,94,0.15);color:#fda4af;border:1px solid rgba(251,113,133,0.38)}
+.aud-pill{font:700 11px var(--mono);padding:3px 9px;border-radius:999px;letter-spacing:.03em}
+.aud-internal{background:rgba(56,189,248,0.12);color:#7dd3fc;border:1px solid rgba(56,189,248,0.28)}
+.aud-external{background:rgba(168,85,247,0.14);color:#d8b4fe;border:1px solid rgba(168,85,247,0.32)}
+.aud-both{background:rgba(45,212,191,0.14);color:#5eead4;border:1px solid rgba(45,212,191,0.32)}
+.pub-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(420px,1fr));gap:16px}
+.pub-card{
+  background:linear-gradient(180deg,rgba(16,24,38,0.92),rgba(11,17,27,0.94));
+  border:1px solid var(--border);border-radius:14px;padding:20px 22px;
+  display:flex;flex-direction:column;gap:12px;transition:border-color .18s;
+}
+.pub-card:hover{border-color:rgba(148,163,184,0.32)}
+.pub-summary{font-size:13.5px;line-height:1.65;color:#cbd5e1}
+.pub-foot{display:flex;justify-content:space-between;align-items:center;gap:10px;padding-top:10px;border-top:1px solid var(--border);font:11.5px var(--mono);color:var(--ink-mute)}
+.pub-footer-note{max-width:1120px;width:100%;margin:0 auto;padding:16px 22px 28px;font-size:12px;color:var(--ink-mute);display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;border-top:1px solid var(--border)}
 .login-box{
-  width:100%;max-width:410px;background:rgba(11,17,27,0.92);backdrop-filter:blur(16px);
-  border:1px solid var(--border);border-radius:16px;padding:34px 30px;
-  box-shadow:0 24px 70px rgba(0,0,0,0.55), inset 0 1px 0 rgba(255,255,255,0.05);
+  width:100%;max-width:410px;background:rgba(11,17,27,0.96);backdrop-filter:blur(16px);
+  border:1px solid var(--border);border-radius:16px;padding:30px 28px;
+  box-shadow:0 24px 70px rgba(0,0,0,0.65), inset 0 1px 0 rgba(255,255,255,0.05);
   position:relative;overflow:hidden;
 }
 .login-box::before{
@@ -234,28 +269,65 @@ tr:hover td{background:rgba(255,255,255,0.02)}
   .app-shell{grid-template-columns:1fr}
   .sidebar{position:static;height:auto;border-right:none;border-bottom:1px solid var(--border)}
   .content{padding:18px 14px 48px}
-  .grid-cards,.two-col{grid-template-columns:1fr}
+  .grid-cards,.two-col,.pub-grid{grid-template-columns:1fr}
   .meta-grid{grid-template-columns:1fr}
 }
 </style>
 </head>
 <body>
 
-<!-- LOGIN VIEW -->
-<section id="loginView" class="login-shell hidden">
-  <div class="login-box">
-    <div class="brand-row">
-      <div class="brand-mark">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#2dd4bf" stroke-width="2">
-          <circle cx="12" cy="12" r="9" opacity=".35"/><circle cx="12" cy="12" r="4"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3"/>
-        </svg>
+<!-- PUBLIC STATUS LANDING VIEW (UNAUTHENTICATED) -->
+<section id="publicView" class="pub-shell hidden">
+  <header class="pub-nav">
+    <div class="pub-nav-inner">
+      <div style="display:flex;align-items:center;gap:11px">
+        <div class="brand-mark" style="width:32px;height:32px">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#2dd4bf" stroke-width="2.1">
+            <circle cx="12" cy="12" r="9" opacity=".35"/><circle cx="12" cy="12" r="4"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3"/>
+          </svg>
+        </div>
+        <div>
+          <div style="font-size:15.5px;font-weight:700;letter-spacing:-.01em">InsightBot Control Tower</div>
+          <div class="kicker" style="font-size:9.5px">PUBLIC TELEMETRY OVERVIEW</div>
+        </div>
       </div>
-      <div>
-        <div class="kicker">YGGBi Intelligence Infrastructure</div>
-        <h1>InsightBot Control Tower</h1>
+      <div style="display:flex;align-items:center;gap:14px">
+        <div class="sb-clock" style="margin:0"><span class="pulse"></span><span id="pubClock">--:--:-- CST</span></div>
+        <button class="btn-primary btn-sm" id="openLoginBtn">登录管理台 →</button>
       </div>
     </div>
-    <p>自动化情报观测与轻控制中心。策略配置与调试由 Agent 维护，控制台提供全盘遥测、完整只读档案与受控调度开关。</p>
+  </header>
+
+  <main class="pub-main">
+    <div id="pubHero" class="pub-hero"></div>
+    <div id="pubKpis" class="kpi-strip"></div>
+    <div id="pubCards" class="pub-grid"></div>
+  </main>
+
+  <footer class="pub-footer-note">
+    <span>YGGBi Strategy Intelligence · 公开页仅展示脱敏任务摘要与运行信号灯</span>
+    <span>查看完整配置、历史产物或调整排期，请点击右上角登录管理台</span>
+  </footer>
+</section>
+
+<!-- LOGIN MODAL -->
+<div id="loginModal" class="modal-bg hidden">
+  <div class="login-box">
+    <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;margin-bottom:12px">
+      <div class="brand-row" style="margin-bottom:0">
+        <div class="brand-mark">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#2dd4bf" stroke-width="2">
+            <circle cx="12" cy="12" r="9" opacity=".35"/><circle cx="12" cy="12" r="4"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3"/>
+          </svg>
+        </div>
+        <div>
+          <div class="kicker">Role-Scoped Access</div>
+          <h1 style="margin:2px 0 0;font-size:19px">登录管理台</h1>
+        </div>
+      </div>
+      <button class="btn-ghost btn-sm" type="button" id="closeLoginBtn">✕</button>
+    </div>
+    <p style="margin-bottom:18px">按角色权限查看授权任务的完整只读配置、历史期次与安全轻控制。</p>
     <div id="loginErr" class="err-banner hidden"></div>
     <form id="loginForm">
       <div class="field"><label for="uInput">Username</label><input id="uInput" type="text" autocomplete="username" required></div>
@@ -263,7 +335,7 @@ tr:hover td{background:rgba(255,255,255,0.02)}
       <button class="btn-primary" style="width:100%;justify-content:center;padding:11px" type="submit">Authenticate →</button>
     </form>
   </div>
-</section>
+</div>
 
 <!-- MAIN APP SHELL -->
 <section id="appView" class="app-shell hidden">
@@ -402,6 +474,8 @@ function updateClock() {
   const s = now.toLocaleTimeString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false });
   const el = document.getElementById("liveClock");
   if (el) el.textContent = `${s} CST`;
+  const pel = document.getElementById("pubClock");
+  if (pel) pel.textContent = `${s} CST`;
 }
 setInterval(updateClock, 1000); updateClock();
 
@@ -490,13 +564,81 @@ function setView(viewName, uid = null) {
   document.querySelectorAll(".nav-item[data-uid]").forEach(b => b.classList.toggle("active", viewName === "detail" && b.dataset.uid === STATE.activeUid));
 }
 
+function renderPublicView(pub) {
+  const counts = pub.counts || { total: 0, green: 0, yellow: 0, red: 0 };
+  const overall = pub.overall_light || "green";
+  const heroCopy = {
+    green: ["ALL PIPELINES OPERATIONAL", "全部公开任务运行正常", "linear-gradient(90deg,transparent,#10b981,transparent)"],
+    yellow: ["ATTENTION RECOMMENDED", "部分任务已暂停或有待关注项", "linear-gradient(90deg,transparent,#f59e0b,transparent)"],
+    red: ["INCIDENT DETECTED", "存在任务最近运行异常", "linear-gradient(90deg,transparent,#fb7185,transparent)"],
+  }[overall] || ["STATUS OVERVIEW", "任务运行状态总览", "linear-gradient(90deg,transparent,#2dd4bf,transparent)"];
+
+  const heroEl = document.getElementById("pubHero");
+  heroEl.style.setProperty("--hero-bar", heroCopy[2]);
+  heroEl.innerHTML = `
+    <div>
+      <div class="kicker">Automated Intelligence Status</div>
+      <h1 class="page-h1" style="margin-top:6px;display:flex;align-items:center;gap:12px">
+        <span class="lamp-dot lamp-${esc(overall)}" style="width:13px;height:13px"></span>
+        ${esc(heroCopy[1])}
+      </h1>
+      <div class="page-sub mono" style="margin-top:6px">${esc(heroCopy[0])} · 仅展示任务摘要、服务对象与运行信号灯</div>
+    </div>
+    <button class="btn-ghost" onclick="openLoginModal()">进入管理台查看完整明细 →</button>
+  `;
+
+  document.getElementById("pubKpis").innerHTML = `
+    <div class="kpi-tile" style="--tile-accent:var(--blue)"><div class="kpi-label">Public Pipelines</div><div class="kpi-num">${counts.total ?? 0}</div><div class="kpi-note">公开展示任务总数</div></div>
+    <div class="kpi-tile" style="--tile-accent:#10b981"><div class="kpi-label">Green · Operational</div><div class="kpi-num" style="color:#34d399">${counts.green ?? 0}</div><div class="kpi-note">绿灯 · 正常运行</div></div>
+    <div class="kpi-tile" style="--tile-accent:#f59e0b"><div class="kpi-label">Yellow · Attention</div><div class="kpi-num" style="color:#fbbf24">${counts.yellow ?? 0}</div><div class="kpi-note">黄灯 · 暂停 / 待审</div></div>
+    <div class="kpi-tile" style="--tile-accent:#fb7185"><div class="kpi-label">Red · Alert</div><div class="kpi-num" style="color:${counts.red ? '#fda4af' : 'var(--ink)'}">${counts.red ?? 0}</div><div class="kpi-note">红灯 · 最近异常</div></div>
+  `;
+
+  const tasks = pub.tasks || [];
+  document.getElementById("pubCards").innerHTML = tasks.length
+    ? tasks.map(t => {
+        const l = t.traffic_light || "yellow";
+        const aud = t.audience || "internal";
+        const audEn = aud === "both" ? "BOTH" : (aud === "external" ? "EXTERNAL" : "INTERNAL");
+        const lightCn = l === "green" ? "绿灯" : (l === "red" ? "红灯" : "黄灯");
+        return `<article class="pub-card">
+          <div class="card-head">
+            <div>
+              <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap">
+                <span class="type-pill">${esc(t.type_label)}</span>
+                <span class="aud-pill aud-${esc(aud)}">对象：${esc(t.audience_label)} · ${audEn}</span>
+              </div>
+              <h2 style="margin:9px 0 0;font-size:18px;font-weight:700;letter-spacing:-.015em">${esc(t.name)}</h2>
+            </div>
+            <span class="lamp-badge lb-${esc(l)}"><span class="lamp-dot lamp-${esc(l)}" style="width:9px;height:9px"></span>${lightCn} · ${esc(t.light_label)}</span>
+          </div>
+          <div class="pub-summary">${esc(t.summary)}</div>
+          <div class="pub-foot">
+            <span>排期节奏：${esc(t.schedule_text || '自动调度')}</span>
+            <span>登录后可查看完整配置与期次</span>
+          </div>
+        </article>`;
+      }).join("")
+    : `<div class="panel">当前暂无公开展示任务。</div>`;
+}
+
+function openLoginModal() {
+  document.getElementById("loginErr").classList.add("hidden");
+  document.getElementById("loginModal").classList.remove("hidden");
+  setTimeout(() => document.getElementById("uInput").focus(), 40);
+}
+function closeLoginModal() {
+  document.getElementById("loginModal").classList.add("hidden");
+}
+
 async function boot() {
   try {
     const ov = await api("/api/overview");
     STATE.user = ov.user;
     STATE.isAdmin = !!ov.is_admin;
     STATE.tasks = ov.tasks || [];
-    document.getElementById("loginView").classList.add("hidden");
+    document.getElementById("publicView").classList.add("hidden");
+    document.getElementById("loginModal").classList.add("hidden");
     document.getElementById("appView").classList.remove("hidden");
     renderSidebar();
     renderOverview(ov);
@@ -505,7 +647,14 @@ async function boot() {
     else if (STATE.view === "audit") await loadAudit();
   } catch (e) {
     document.getElementById("appView").classList.add("hidden");
-    document.getElementById("loginView").classList.remove("hidden");
+    document.getElementById("publicView").classList.remove("hidden");
+    try {
+      const pub = await api("/api/public/summary");
+      renderPublicView(pub);
+    } catch (pubErr) {
+      document.getElementById("pubCards").innerHTML = `<div class="err-banner">加载公开状态失败：${esc(pubErr.message)}</div>`;
+    }
+    if (location.pathname.endsWith("/login")) openLoginModal();
   }
 }
 
@@ -1130,6 +1279,10 @@ document.getElementById("loginForm").addEventListener("submit", async ev => {
     await boot();
   } catch (e) { errEl.textContent = e.message; errEl.classList.remove("hidden"); }
 });
+document.getElementById("openLoginBtn").addEventListener("click", openLoginModal);
+document.getElementById("closeLoginBtn").addEventListener("click", closeLoginModal);
+document.getElementById("loginModal").addEventListener("click", e => { if (e.target.id === "loginModal") closeLoginModal(); });
+document.addEventListener("keydown", e => { if (e.key === "Escape") closeLoginModal(); });
 document.getElementById("logoutBtn").addEventListener("click", async () => { await api("/api/auth/logout", { method: "POST" }).catch(() => {}); location.reload(); });
 document.getElementById("refreshBtn").addEventListener("click", () => boot());
 document.getElementById("schedCancelBtn").addEventListener("click", () => document.getElementById("schedBackdrop").classList.add("hidden"));

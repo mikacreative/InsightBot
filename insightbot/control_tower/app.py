@@ -127,6 +127,11 @@ def create_app(
     def healthz() -> dict[str, Any]:
         return {"status": "ok", "service": "insightbot-control-tower", "version": __version__}
 
+    @app.get(f"{bp}/api/public/summary")
+    def public_summary() -> dict[str, Any]:
+        """Unauthenticated sanitized status summary (name, brief overview, internal/external/both, traffic light)."""
+        return registry.list_public_summary()
+
     @app.get(f"{bp}")
     def base_redirect() -> Response:
         if bp:

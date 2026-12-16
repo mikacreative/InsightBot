@@ -80,6 +80,38 @@ def _compute_rss_next_run(sched: dict[str, Any], enabled: bool, now: dt.datetime
     return ""
 
 
+AUDIENCE_LABELS: dict[str, str] = {
+    "internal": "内部",
+    "external": "外部",
+    "both": "内外部",
+}
+LIGHT_LABELS: dict[str, str] = {
+    "green": "运行正常",
+    "yellow": "待关注 / 已暂停",
+    "red": "运行异常",
+}
+
+
+def _normalize_audience(raw: Any, default: str = "internal") -> tuple[str, str]:
+    val = str(raw or "").strip().lower()
+    if val in AUDIENCE_LABELS:
+        return val, AUDIENCE_LABELS[val]
+    return default, AUDIENCE_LABELS.get(default, "内部")
+
+
+def _compute_traffic_light(item: TaskSummary) -> tuple[str, str]:
+    """Compute public green/yellow/red signal without exposing internal failure traces."""
+    if item.last_status == "failed":
+        return "red", "最近运行异常"
+    if not item.enabled or item.last_status == "paused":
+        return "yellow", "已暂停调度"
+    if item.last_status != "verified":
+        return "yellow", "待首次运行"
+    if item.pending_count > 0:
+        return "yellow", "运行正常 · 有待审建议"
+    return "green", "运行正常"
+
+
 @dataclass
 class TaskSummary:
     uid: str
@@ -103,6 +135,9 @@ class TaskSummary:
     last_error: str = ""
     capabilities: list[str] = field(default_factory=list)
     sparkline: list[dict[str, Any]] = field(default_factory=list)
+    public_visible: bool = True
+    public_summary: str = ""
+    audience: str = "internal"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -313,6 +348,14 @@ class EditorialRssAdapter:
 
             ch_ids = [str(c) for c in (tdef.get("channels") or [])]
             delivery_summary = "、".join(ch_labels.get(c, c) for c in ch_ids) or "未绑定频道"
+            pub_cfg = tdef.get("public") if isinstance(tdef.get("public"), dict) else {}
+            sec_names = list((tdef.get("sections") or {}).keys()) if isinstance(tdef.get("sections"), dict) else []
+            default_summary = (
+                f"自动聚合公开行业信源，围绕{'、'.join(sec_names[:4])}筛选高价值动态并推送简报。"
+                if sec_names
+                else "自动聚合公开行业信源并定时生成营销情报简报。"
+            )
+            aud_code, _ = _normalize_audience(pub_cfg.get("audience"), default="internal")
 
             out.append(
                 TaskSummary(
@@ -320,7 +363,7 @@ class EditorialRssAdapter:
                     project_key=tid,
                     adapter_type=self.adapter_type,
                     type_label="行业日报 (RSS)",
-                    name=str(tdef.get("name") or tid),
+                    name=str(pub_cfg.get("name") or tdef.get("name") or tid),
                     enabled=enabled,
                     schedule_text=sched_text,
                     schedule_editable=True,
@@ -337,6 +380,9 @@ class EditorialRssAdapter:
                     last_error=last_error,
                     capabilities=["toggle", "schedule", "run_now"],
                     sparkline=spark,
+                    public_visible=bool(pub_cfg.get("visible", True)),
+                    public_summary=str(pub_cfg.get("summary") or default_summary).strip(),
+                    audience=aud_code,
                 )
             )
         return out
@@ -674,6 +720,20 @@ class AdaptiveBriefAdapter:
             ed_hint = "（每月首周一小红书专题）" if sched["monthly_first_monday_edition"] else ""
             sched_text = f"{_format_days_cn(sched['days_of_week'])} {sched['hour']:02d}:{sched['minute']:02d}{ed_hint}"
             delivery_cfg = profile.get("delivery") or {}
+            pub_cfg = profile.get("public") if isinstance(profile.get("public"), dict) else {}
+            sem_cfg = profile.get("semantic") if isinstance(profile.get("semantic"), dict) else {}
+            proc_sections = [
+                str(s.get("name") or "").strip()
+                for s in ((profile.get("procedural") or {}).get("sections") or [])
+                if isinstance(s, dict) and str(s.get("name") or "").strip()
+            ]
+            if proc_sections:
+                clean_secs = [re.sub(r"^[^\w\u4e00-\u9fff]+", "", s).strip() for s in proc_sections]
+                default_summary = f"围绕{'、'.join(clean_secs[:3])}持续追踪公开动态与精选播客洞察。"
+            else:
+                mkt = str(sem_cfg.get("market") or "").strip()
+                default_summary = f"面向{mkt}的自适应策略情报与竞品动向追踪。" if mkt else "客户专属自适应策略情报简报。"
+            aud_code, _ = _normalize_audience(pub_cfg.get("audience"), default="internal")
             pending = self._pending_items(memory)
             spark = [
                 {
@@ -691,7 +751,7 @@ class AdaptiveBriefAdapter:
                     project_key=pid,
                     adapter_type=self.adapter_type,
                     type_label="客户自适应简报",
-                    name=str(profile.get("display_name") or pid),
+                    name=str(pub_cfg.get("name") or profile.get("display_name") or pid),
                     enabled=sched["enabled"],
                     schedule_text=sched_text,
                     schedule_editable=True,
@@ -716,6 +776,9 @@ class AdaptiveBriefAdapter:
                     last_error=last_error,
                     capabilities=["toggle", "schedule", "feedback_triage", "run_now"],
                     sparkline=spark,
+                    public_visible=bool(pub_cfg.get("visible", True)),
+                    public_summary=str(pub_cfg.get("summary") or default_summary).strip(),
+                    audience=aud_code,
                 )
             )
         return out
@@ -1137,6 +1200,7 @@ class GenericReceiptAdapter:
             tid = str(raw.get("task_id") or path.stem).strip()
             enabled = bool(raw.get("enabled", True))
             st = str(raw.get("last_status") or ("paused" if not enabled else "never"))
+            aud_code, _ = _normalize_audience(raw.get("audience"), default="internal")
             out.append(
                 TaskSummary(
                     uid=f"external:{tid}",
@@ -1159,6 +1223,9 @@ class GenericReceiptAdapter:
                     cost_30d_cny=_parse_cny(raw.get("cost_30d_cny")) if raw.get("cost_30d_cny") is not None else None,
                     last_error=str(raw.get("last_error") or ""),
                     capabilities=[],
+                    public_visible=bool(raw.get("public_visible", True)),
+                    public_summary=str(raw.get("public_summary") or raw.get("summary") or "外部扩展自动化洞察任务。").strip(),
+                    audience=aud_code,
                 )
             )
         return out
@@ -1227,6 +1294,36 @@ class ControlRegistry:
             if not can_ctrl:
                 d["pending_count"] = 0
         return d
+
+    def list_public_summary(self, now: dt.datetime | None = None) -> dict[str, Any]:
+        """Strictly sanitized public portfolio summary (no emails, costs, errors, private URLs, or internal configs)."""
+        items: list[dict[str, Any]] = []
+        counts = {"total": 0, "green": 0, "yellow": 0, "red": 0}
+        for task in self.all_summaries(now):
+            if not task.public_visible:
+                continue
+            light, light_label = _compute_traffic_light(task)
+            aud_code, aud_label = _normalize_audience(task.audience)
+            counts["total"] += 1
+            counts[light] += 1
+            items.append(
+                {
+                    "name": task.name,
+                    "type_label": task.type_label,
+                    "summary": task.public_summary,
+                    "audience": aud_code,
+                    "audience_label": aud_label,
+                    "traffic_light": light,
+                    "light_label": light_label,
+                    "schedule_text": task.schedule_text,
+                }
+            )
+        overall = "red" if counts["red"] > 0 else ("yellow" if counts["yellow"] > 0 else "green")
+        return {
+            "overall_light": overall,
+            "counts": counts,
+            "tasks": items,
+        }
 
     def list_for_user(self, user: UserPrincipal, now: dt.datetime | None = None) -> list[dict[str, Any]]:
         return [

@@ -405,3 +405,76 @@ def test_role_isolation_viewer_operator_admin_and_zero_sudo_mutations(tmp_path: 
     # Disabling viewer immediately invalidates their active session cookie
     assert users.set_enabled("annie", False) is True
     assert c_view.get("/insightbot/api/overview").status_code == 401
+
+
+def test_public_summary_traffic_lights_audience_and_zero_leakage(tmp_path: Path):
+    cfg, users, sessions, audit = _seed_workspace(tmp_path)
+    # Add an explicit external task (red) and a hidden secret task (public_visible=False)
+    (cfg.external_tasks_dir / "client_feed.json").write_text(
+        json.dumps(
+            {
+                "task_id": "client_feed",
+                "name": "客户公开舆情监测",
+                "type_label": "舆情监测",
+                "enabled": True,
+                "last_status": "failed",
+                "audience": "both",
+                "public_summary": "同步监测公开社媒与媒体声量变化。",
+                "last_error": "SECRET_STACKTRACE_DO_NOT_LEAK",
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    (cfg.external_tasks_dir / "secret_pitch.json").write_text(
+        json.dumps(
+            {
+                "task_id": "secret_pitch",
+                "name": "未公开比稿项目",
+                "public_visible": False,
+                "enabled": True,
+                "last_status": "verified",
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    app = create_app(config=cfg, user_store=users, sessions=sessions, audit=audit, base_path="/insightbot")
+    client = TestClient(app)
+
+    r = client.get("/insightbot/api/public/summary")
+    assert r.status_code == 200
+    data = r.json()
+    assert data["overall_light"] == "red"
+    names = [t["name"] for t in data["tasks"]]
+    assert "未公开比稿项目" not in names
+    assert "Sun Life 香港永明金融" in names
+    assert "每日营销简报" in names
+    assert "客户公开舆情监测" in names
+
+    by_name = {t["name"]: t for t in data["tasks"]}
+    # Daily_brief: verified + enabled + 0 pending -> green
+    assert by_name["每日营销简报"]["traffic_light"] == "green"
+    assert by_name["每日营销简报"]["audience"] == "internal"
+    # Sun Life: has 1 pending team suggestion in seed -> yellow
+    assert by_name["Sun Life 香港永明金融"]["traffic_light"] == "yellow"
+    # Client feed: failed -> red, audience=both
+    assert by_name["客户公开舆情监测"]["traffic_light"] == "red"
+    assert by_name["客户公开舆情监测"]["audience"] == "both"
+    assert by_name["客户公开舆情监测"]["audience_label"] == "内外部"
+
+    # Strict zero-leakage check on public payload
+    dumped = json.dumps(data, ensure_ascii=False)
+    for forbidden in (
+        "mika.wang@yggbi.com",
+        "annie@yggbi.com",
+        "ops-test/briefs",
+        "SUPER_SECRET_NEVER_EXPOSE",
+        "INTERNAL_TRACE_ONLY_ADMIN",
+        "SECRET_STACKTRACE_DO_NOT_LEAK",
+        "deadbeef_hash_never_expose",
+        "cost_30d_cny",
+        "artifact_url",
+    ):
+        assert forbidden not in dumped, f"Public summary leaked {forbidden!r}"
