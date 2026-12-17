@@ -44,9 +44,9 @@ from insightbot.content_studio.workflows import WorkflowEngine
 class TestSunLifeLinter:
     def test_clean_copy_passes_green(self) -> None:
         text = (
-            "永明金融集团 1865 年创立于加拿大多伦多（逾 160 年），"
+            "永明金融集团 1865 年创立于加拿大蒙特利尔（逾 160 年，现全球总部位于多伦多），"
             "香港永明自 1892 年扎根香港逾 130 年（2027 年将迎来入港 135 周年）。"
-            "2026 年 3 月，标普全球评级由 AA- 上调至 AA（展望稳定）。"
+            "2026 年 3 月，香港永明金融有限公司获标普全球评级由 AA- 上调至 AA（展望稳定）。"
             "在家庭财富刊物《家业有明方》中，我们建议第一步先厘清保证利益与非保证分红的边界，"
             "确保最近三年的现金流安排稳健从容。Making life brighter"
         )
@@ -89,8 +89,24 @@ class TestSunLifeLinter:
         assert rep.verdict == "RED"
         assert any(f.rule_id == "L02_FACT_1892_CANADA" for f in rep.findings)
 
-        rep_ok = lint_sunlife("永明金融集团 1865 年创立于加拿大，1892 年扎根香港逾 130 年。")
-        assert not any(f.rule_id == "L02_FACT_1892_CANADA" for f in rep_ok.findings)
+        # Wrong founding city: Toronto instead of Montreal -> RED
+        for wrong in (
+            "永明金融集团 1865 年创立于加拿大多伦多。",
+            "永明 1865 年始于多伦多，服务全球家庭。",
+            "1865 加拿大多伦多创立的百年保险机构。",
+        ):
+            rep_tor = lint_sunlife(wrong)
+            assert rep_tor.verdict == "RED", wrong
+            assert any(f.rule_id == "L02_FACT_1892_CANADA" for f in rep_tor.findings), wrong
+            assert any("蒙特利尔" in f.fix_hint for f in rep_tor.findings)
+
+        # Correct Montreal founding + Toronto global HQ -> PASS
+        for ok in (
+            "永明金融集团 1865 年创立于加拿大蒙特利尔，现全球总部位于多伦多；1892 年扎根香港逾 130 年。",
+            "集团 1865 年创立于加拿大蒙特利尔（全球总部落户多伦多），1892 年扎根香港。",
+        ):
+            rep_ok = lint_sunlife(ok)
+            assert not any(f.rule_id == "L02_FACT_1892_CANADA" for f in rep_ok.findings), rep_ok.to_dict()
 
     def test_l03_deprecated_terms_and_meta_exemption(self) -> None:
         rep = lint_sunlife("欢迎来到永明会客厅，本期家有明方栏目由 Sun Life Financial 呈现。")
@@ -150,11 +166,26 @@ class TestSunLifeLinter:
         assert rep.verdict == "YELLOW"
         assert len(l08) >= 5
 
-        good = "Making life brighter. Wait no punct: Making life brighter — We serve every Client. 标普由 AA- 上调至 AA，逾 135 年。"
-        # Remove the first trailing punct to test clean exemptions
-        good_clean = "Making life brighter — We serve every Client. 标普评级由 AA- 上调至 AA，逾 135 年。"
+        good_clean = (
+            "Making life brighter — We serve every Client. "
+            "香港永明金融有限公司获标普全球评级由 AA- 上调至 AA，逾 135 年。"
+        )
         rep_after = lint_sunlife(good_clean, reference_date=dt.date(2027, 2, 22))
         assert not [f for f in rep_after.findings if f.rule_id == "L08_BRAND_MECHANICS"], rep_after.to_dict()
+
+        # S&P AA without HK entity -> YELLOW; with 香港永明金融有限公司 / Sun Life Hong Kong -> PASS
+        rep_missing_entity = lint_sunlife("2026 年 3 月获标普全球评级 AA（展望稳定）。")
+        assert rep_missing_entity.verdict == "YELLOW"
+        assert any(
+            f.rule_id == "L08_BRAND_MECHANICS" and "香港永明金融有限公司" in f.fix_hint
+            for f in rep_missing_entity.findings
+        )
+
+        rep_with_cn_entity = lint_sunlife("香港永明金融有限公司获标普全球评级 AA（展望稳定）。")
+        assert not [f for f in rep_with_cn_entity.findings if f.rule_id == "L08_BRAND_MECHANICS"]
+
+        rep_with_en_entity = lint_sunlife("Sun Life Hong Kong Limited holds an S&P AA rating.")
+        assert not [f for f in rep_with_en_entity.findings if f.rule_id == "L08_BRAND_MECHANICS"]
 
     def test_l09_serious_emoji(self) -> None:
         rep = lint_sunlife("关于重疾理赔资料准备清单 📌 建议提前整理。")
@@ -258,7 +289,7 @@ def studio_env(tmp_path: Path):
     kb_dir = tmp_path / "sunlife_agent_kb"
     kb_dir.mkdir(parents=True)
     (kb_dir / "01_brand_facts_verified.md").write_text(
-        "# 品牌事实\n- 1865年加拿大，1892年香港逾130年\n- 标普AA，AUM 约 1.60 万亿加元\n",
+        "# 品牌事实\n- 1865年创立于加拿大蒙特利尔（现全球总部位于多伦多），1892年扎根香港逾130年\n- 香港永明金融有限公司标普AA，AUM 约 1.60 万亿加元\n",
         encoding="utf-8",
     )
     (kb_dir / "02_compliance_redlines.md").write_text(

@@ -72,6 +72,11 @@ _RE_L02_1892_CANADA = re.compile(
     r"加拿大[^，。；,;\n]{0,6}1892\s*年?(?!\s*(?:扎根|进入|入驻|来到|落地|设立)?香港)|"
     r"1892\s*年?[^，。；,;\n]{0,6}多伦多)"
 )
+_RE_L02_TORONTO_FOUNDING = re.compile(
+    r"(?:1865\s*年?[^，。；,;\n]{0,6}(?:创立|始于|成立|起源|发源)[^，。；,;\n]{0,4}(?:加拿大)?多伦多|"
+    r"1865\s*年?[^，。；,;\n]{0,4}(?:加拿大)?多伦多(?:创立|成立|起源)|"
+    r"(?:创立|始于|成立|起源|发源)于(?:加拿大)?多伦多)"
+)
 
 _RE_L03_DEPRECATED = re.compile(
     r"(?:会客厅|旗舰店|家有明方|岁月有铭记|岁月有明迹|时间博物馆|"
@@ -109,6 +114,8 @@ _RE_L07_TIMING = re.compile(
 _RE_L08_SLOGAN_PUNCT = re.compile(r"Making\s+life\s+brighter[.!。！?？]", re.I)
 _RE_L08_LOWER_CLIENT = re.compile(r"(?<![A-Za-z])clients?(?![A-Za-z])")
 _RE_L08_SP_AA_MINUS = re.compile(r"(?:标普|S&P|评级)[^。\n]{0,12}AA-")
+_RE_L08_SP_AA = re.compile(r"(?:标普(?:全球)?|S&P)[^。\n]{0,16}(?<![A-Za-z])AA(?![A-Za-z-])", re.I)
+_RE_L08_HK_ENTITY = re.compile(r"(?:香港永明金融有限公司|香港永明|Sun\s*Life\s*Hong\s*Kong)", re.I)
 _RE_L08_AA_UPGRADE = re.compile(r"(?:由|从)?\s*AA-\s*(?:上调|升|调升)至\s*AA")
 _RE_L08_135_YEARS = re.compile(r"(?:逾|超过)\s*135\s*年")
 _RE_L08_OLD_FONTS = re.compile(r"\b(?:Agenda|Giovanni)\b")
@@ -357,7 +364,7 @@ def lint_sunlife(
             "建议按语境替换为「很/颇为/尤为/较难」等更克制的表达。",
         )
 
-    # ---------------- L02: 1892 Canada Fact Error (RED) ----------------
+    # ---------------- L02: 1892 Canada & Wrong Founding City (RED) ----------------
     for m in _RE_L02_1892_CANADA.finditer(body):
         add(
             "L02_FACT_1892_CANADA",
@@ -366,7 +373,17 @@ def lint_sunlife(
             m.start(),
             m.end(),
             "品牌历史年份事实错误：1892 年是扎根香港年份，非创立于加拿大年份。",
-            "修正为「1865 年创立于加拿大多伦多（逾 160 年）；1892 年扎根香港」。",
+            "修正为「1865 年创立于加拿大蒙特利尔（逾 160 年，现全球总部位于多伦多）；1892 年扎根香港」。",
+        )
+    for m in _RE_L02_TORONTO_FOUNDING.finditer(body):
+        add(
+            "L02_FACT_1892_CANADA",
+            "RED",
+            m.group(0),
+            m.start(),
+            m.end(),
+            "永明 1865 年创立地为加拿大蒙特利尔，多伦多为后来设立的全球总部城市。",
+            "修正为「1865 年创立于加拿大蒙特利尔（逾 160 年，现全球总部位于多伦多）；1892 年扎根香港」。",
         )
 
     # ---------------- L03: Deprecated Terms (RED) ----------------
@@ -490,8 +507,19 @@ def lint_sunlife(
             m.group(0),
             m.start(),
             m.end(),
-            "标普全球评级已于 2026 年 3 月由 AA- 上调至 AA，不应单独沿用旧评级 AA-。",
-            "更新为「标普全球评级 AA（展望稳定）」或写清「2026 年 3 月由 AA- 上调至 AA」。",
+            "香港永明金融有限公司标普全球评级已于 2026 年 3 月由 AA- 上调至 AA，不应单独沿用旧评级 AA-。",
+            "更新为「香港永明金融有限公司获标普全球评级 AA（展望稳定，2026 年 3 月由 AA- 上调）」。",
+        )
+    m_sp_aa = _RE_L08_SP_AA.search(body)
+    if m_sp_aa and not _RE_L08_HK_ENTITY.search(body):
+        add(
+            "L08_BRAND_MECHANICS",
+            "YELLOW",
+            m_sp_aa.group(0),
+            m_sp_aa.start(),
+            m_sp_aa.end(),
+            "引用标普全球评级 AA 时未明确具体评级主体（2026 年 3 月上调主体为香港永明金融有限公司）。",
+            "标普 AA 评级主体须明确写到「香港永明金融有限公司（Sun Life Hong Kong Limited）」。",
         )
     if today < ANNIVERSARY_135_DATE:
         for m in _RE_L08_135_YEARS.finditer(body):
@@ -642,7 +670,7 @@ def lint_sunlife(
                 m.start(),
                 m.end(),
                 "混淆了永明金融集团与香港永明的历史年份。",
-                "严格区分：永明金融集团 1865 年创立于加拿大（逾 160 年）；香港永明 1892 年扎根香港（逾 130 年，2027 年 135 周年）。",
+                "严格区分：永明金融集团 1865 年创立于加拿大蒙特利尔（逾 160 年，现全球总部位于多伦多）；香港永明 1892 年扎根香港（逾 130 年，2027 年 135 周年）。",
             )
 
     # ---------------- L16: Fabricated First-Person Agent Voice (RED) ----------------

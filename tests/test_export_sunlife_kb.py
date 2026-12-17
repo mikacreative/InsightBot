@@ -369,9 +369,15 @@ def test_fact_sheet_deterministic_fixes_and_corrupted_json_cleanup(tmp_path: Pat
     facts_md = files["01_brand_facts_verified.md"]
     flags = manifest["source_audit_flags"]
 
-    # #3 l42gfD fixed
-    assert "1865 年创立于加拿大多伦多（逾 160 年）；1892 年扎根香港（香港首间跨国人寿保险公司，2027 年入港 135 周年）" in facts_md
+    # #3 l42gfD fixed (1865 Montreal founding, Toronto global HQ)
+    assert (
+        "1865 年创立于加拿大蒙特利尔（逾 160 年，现全球总部位于多伦多）；"
+        "1892 年扎根香港（香港首间跨国人寿保险公司，2027 年入港 135 周年）"
+    ) in facts_md
     assert "l42gfD" in flags["fact_sheet_fixed_records"]
+
+    # #5 hYBPbw explicitly scopes S&P AA rating to 香港永明金融有限公司
+    assert "香港永明金融有限公司（Sun Life Hong Kong Limited）获标普全球评级 AA" in facts_md
 
     # #7 KiRLPg split
     assert "KiRLPg-A" in facts_md
@@ -399,6 +405,7 @@ def test_fact_sheet_deterministic_fixes_and_corrupted_json_cleanup(tmp_path: Pat
     for expected in [
         "1.60 万亿加元",
         "8.83 万亿港元",
+        "香港永明金融有限公司（Sun Life Hong Kong Limited）",
         "2026-03 由 AA- 上调",
         "56 岁",
         "2.9 万亿美元",
@@ -465,6 +472,37 @@ def test_editorial_positioning_strips_internal_names_and_195_kpi(tmp_path: Path)
     assert "p36_family_19children.jpg" not in pos_md
     for forbidden in ["Annie", "Tina", "Tanya", "Alice", "华生", "Maggie", "195"]:
         assert forbidden not in pos_md
+
+
+def test_founding_city_montreal_auto_sanitizer_and_sp_entity(tmp_path: Path) -> None:
+    src = _create_synthetic_source_tree(tmp_path / "src")
+    # Inject stale Toronto founding text into PocketCard & Training while keeping a warning example
+    pocket = src / mod.REL_POCKET_CARD
+    pocket.write_text(
+        "# 永明内容编辑口袋速查卡（2 页随身版）\n\n"
+        "| 维度 | 口径 | 常见错误 |\n|---|---|---|\n"
+        "| 创立 | **1865 年创立于加拿大多伦多**（逾 160 年） | ❌ 误写成“1865 年创立于多伦多” |\n",
+        encoding="utf-8",
+    )
+    training = src / mod.REL_TRAINING_WORKSHOP
+    training.write_text(
+        "### 1.2 竞品身位（10 min）\n"
+        "| 品牌 | 底色 |\n|---|---|\n"
+        "| 友邦 | **1865 加拿大多伦多创立（逾 160 年）** |\n",
+        encoding="utf-8",
+    )
+
+    files, _ = mod.build_internal_kb(src, as_of_date=date(2026, 12, 17))
+    pos_md = files["04_editorial_positioning_5columns.md"]
+    facts_md = files["01_brand_facts_verified.md"]
+
+    # Stale Toronto founding assertions auto-corrected to Montreal + Toronto global HQ
+    assert "**1865 年创立于加拿大蒙特利尔**（逾 160 年，现全球总部位于多伦多）" in pos_md
+    assert "1865 加拿大蒙特利尔创立（逾 160 年，现全球总部位于多伦多）" in pos_md
+    # Warning example in the "常见错误" column is preserved intact
+    assert "误写成“1865 年创立于多伦多”" in pos_md
+    # S&P AA rating explicitly names 香港永明金融有限公司
+    assert "香港永明金融有限公司（Sun Life Hong Kong Limited）" in facts_md
 
 
 def test_qc_rubric_internal_fenced_vs_external_anonymized(tmp_path: Path) -> None:

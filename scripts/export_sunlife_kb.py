@@ -336,21 +336,22 @@ def build_brand_facts_verified(source_dir: Path, audit_flags: dict[str, Any]) ->
             )
             continue
 
-        # #3 l42gfD -> deterministic historical correction
+        # #3 l42gfD -> deterministic historical correction (1865 Montreal founding, Toronto global HQ)
         if rec_id == "l42gfD" or re.search(r"1892\s*年始于加拿大", fact):
             fixed_ids.append(rec_id or "l42gfD")
             verified_rows.append(
                 {
                     "id": rec_id or "l42gfD",
                     "fact": (
-                        "1865 年创立于加拿大多伦多（逾 160 年）；"
+                        "1865 年创立于加拿大蒙特利尔（逾 160 年，现全球总部位于多伦多）；"
                         "1892 年扎根香港（香港首间跨国人寿保险公司，2027 年入港 135 周年）"
                     ),
                     "status": "已核实修正（可对外）",
                     "source": source or "Corporate Brochure 2026.09 p5-6",
                     "note": (
-                        "已纠正旧手册印刷笔误（严禁再写「1892 年始于加拿大」）；"
-                        "须严格区分集团创立（1865 加拿大 / 逾 160 年）与香港扎根（1892 香港 / 逾 130 年）。"
+                        "已纠正旧手册印刷笔误（严禁再写「1892 年始于加拿大」或「1865 年创立于多伦多」）；"
+                        "1865 年创立地为加拿大蒙特利尔，多伦多为后来设立的全球总部城市；"
+                        "须严格区分集团创立（1865 蒙特利尔 / 逾 160 年）与香港扎根（1892 香港 / 逾 130 年）。"
                     ),
                 }
             )
@@ -385,9 +386,14 @@ def build_brand_facts_verified(source_dir: Path, audit_flags: dict[str, Any]) ->
                 "2027-02-22 为入港 135 周年；在该日期前严禁写成「逾 135 年」，"
                 "统一写「逾 130 年」或「近 135 年 / 2027 年迈向入港 135 周年」。"
             )
-        # #5 hYBPbw -> add AA- guardrail
+        # #5 hYBPbw -> explicitly scope S&P AA entity to 香港永明金融有限公司 + AA- guardrail
         elif rec_id == "hYBPbw":
+            fact = (
+                "香港永明金融有限公司（Sun Life Hong Kong Limited）获标普全球评级 AA"
+                "（2026-03 由 AA- 上调，展望稳定，核心子公司）"
+            )
             note = (
+                "引用标普 AA 评级时必须明确主体为「香港永明金融有限公司（Sun Life Hong Kong Limited）」；"
                 "禁止继续单独使用过期的「AA-」（仅可在说明「2026-03 由 AA- 上调至 AA」时提及）；"
                 "资产管理规模须附币种见下方 2026 基准数据。"
             )
@@ -470,7 +476,7 @@ def build_brand_facts_verified(source_dir: Path, audit_flags: dict[str, Any]) ->
             "| 数据维度 | 准确数字与可对外口径 | 严格分母 / 地域 / 合规限定 | 权威来源 |",
             "|---|---|---|---|",
             "| **集团资管规模（AUM）** | 约 **1.60 万亿加元**（约 **8.83 万亿港元**） | 必须注明币种，不可混用或漏写货币单位 | Sun Life 2025 Annual Report / Corporate Brochure |",
-            "| **标普全球评级** | **AA**（2026-03 由 AA- 上调，展望稳定） | 禁止单独沿用过期评级 `AA-`；仅可在说明「由 AA- 上调至 AA」时提及 | Corporate Brochure 2026.09 p14 |",
+            "| **标普全球评级（主体明确）** | **香港永明金融有限公司（Sun Life Hong Kong Limited）**获标普全球评级 **AA**（2026-03 由 AA- 上调，展望稳定，核心子公司） | 凡引用标普 AA 评级**必须明确主体为香港永明金融有限公司**；禁止单独沿用过期评级 `AA-`（仅可在说明「由 AA- 上调至 AA」时提及） | Corporate Brochure 2026.09 p14 |",
             "| **内地创富一代年龄 & 香港跨境规模** | 中国内地创富一代中位数年龄约 **56 岁**；香港跨境财富管理规模约 **2.9 万亿美元**（**位居全球前列**），内地资金占比近六成 | 小红书及内地对外文案**严禁写「全球最大」**，必须改写为「位居全球前列」 | BCG《2026 全球财富报告》 |",
             "| **二代年龄、共同领航与留学比例** | 二代平均年龄约 **39 岁**；约 **97%** 经历两代共同管理（Co-Piloting）；至少 **56%** 具海外留学背景 | 样本为胡润承创研究 150 位上榜者，不可泛化为全部中国家庭 | 胡润 2026 承创研究（n=150） |",
             "| **永明亚洲传承担忧（52%）** | 在「担心财富难以跨代延续」的子组中，**52%** 担心继承人尚未准备好管理财富 | **覆盖亚洲六地（n=3,073），不含中国内地**；必须保留「有延续担忧子组」分母，严禁写成「52% 的中国父母」 | Sun Life 永明亚洲 2026《亚洲财富传承研究》 |",
@@ -670,9 +676,55 @@ def build_brand_voice(source_dir: Path, audit_flags: dict[str, Any]) -> str:
     return "\n".join(parts).rstrip() + "\n"
 
 
+def normalize_brand_facts_in_markdown(text: str) -> str:
+    """Auto-correct known founding-city (Toronto -> Montreal) phrasing in ingested markdown.
+
+    Preserves explicit anti-pattern examples (e.g. `❌ 误写成“...1865 年创立于多伦多”`).
+    """
+    warn_ctx_re = re.compile(r"(?:❌|误写成|严禁|禁止|勿写|错句)")
+
+    def _replace_unless_warning(pattern: re.Pattern[str], repl: str, src: str) -> str:
+        def _cb(match: re.Match[str]) -> str:
+            line_start = src.rfind("\n", 0, match.start()) + 1
+            cell_start = max(line_start, src.rfind("|", line_start, match.start()) + 1)
+            prefix = src[cell_start : match.start()]
+            if warn_ctx_re.search(prefix):
+                return match.group(0)
+            return repl
+
+        return pattern.sub(_cb, src)
+
+    cleaned = text
+    rules: tuple[tuple[re.Pattern[str], str], ...] = (
+        (
+            re.compile(r"\*\*1865\s*年(?:创立于|始于)(?:加拿大)?多伦多\*\*（逾\s*160\s*年）"),
+            "**1865 年创立于加拿大蒙特利尔**（逾 160 年，现全球总部位于多伦多）",
+        ),
+        (
+            re.compile(r"1865\s*年(?:创立于|始于)(?:加拿大)?多伦多（逾\s*160\s*年）"),
+            "1865 年创立于加拿大蒙特利尔（逾 160 年，现全球总部位于多伦多）",
+        ),
+        (
+            re.compile(r"1865\s*年(?:创立于|始于)(?:加拿大)?多伦多"),
+            "1865 年创立于加拿大蒙特利尔（现全球总部位于多伦多）",
+        ),
+        (
+            re.compile(r"1865\s*加拿大多伦多创立（逾\s*160\s*年）"),
+            "1865 加拿大蒙特利尔创立（逾 160 年，现全球总部位于多伦多）",
+        ),
+        (
+            re.compile(r"1865\s*加拿大多伦多创立"),
+            "1865 加拿大蒙特利尔创立（现全球总部位于多伦多）",
+        ),
+    )
+    for pat, repl in rules:
+        cleaned = _replace_unless_warning(pat, repl, cleaned)
+    return cleaned
+
+
 def _sanitize_training_table_block(text: str) -> str:
     """Remove internal team names, KPI 195, meeting dates, and internal asset paths from workshop excerpts."""
-    cleaned = text
+    cleaned = normalize_brand_facts_in_markdown(text)
     # Remove internal image filename parentheticals like （`p36_family_19children.jpg`）
     cleaned = re.sub(r"（`[^`]+\.(?:jpg|jpeg|png|webp)`）", "", cleaned)
     # Remove external writer personal name
@@ -692,11 +744,12 @@ def build_editorial_positioning(source_dir: Path, audit_flags: dict[str, Any]) -
     if not pocket_raw:
         raise FileNotFoundError(f"Required PocketCard not found: {source_dir / REL_POCKET_CARD}")
 
+    pocket_clean = normalize_brand_facts_in_markdown(strip_yaml_frontmatter(pocket_raw))
     training_raw = _read_optional_text(source_dir / REL_TRAINING_WORKSHOP)
     parts: list[str] = [
         "# Sun Life 永明小红书编辑定位、五大官方栏目与采编方法",
         "",
-        strip_yaml_frontmatter(pocket_raw)
+        pocket_clean
         .replace("# 永明内容编辑口袋速查卡（2 页随身版）", "## 一、编辑口袋速查基准（定位 · 支柱 · 五大官方栏目 · 四步口诀）")
         .strip(),
     ]
@@ -753,8 +806,8 @@ def build_editorial_positioning(source_dir: Path, audit_flags: dict[str, Any]) -
                 "",
                 "| 品牌 | 公众常见印象 | 永明（Sun Life）差异化底色 | 写稿避坑提醒 |",
                 "|---|---|---|---|",
-                "| **友邦（AIA）** | 大体量、大众温情 | 1865 加拿大创立（逾 160 年）· 1892 扎根香港 | 避开友邦式家庭催泪大团圆 |",
-                "| **保诚（Prudential）** | 港险强心智、主打分红储蓄 | 标普 AA（2026-03 上调）· 全球资管底盘（1.60 万亿加元） | 别用收益演示数字硬卷 |",
+                "| **友邦（AIA）** | 大体量、大众温情 | 1865 加拿大蒙特利尔创立（逾 160 年，现全球总部位于多伦多）· 1892 扎根香港 | 避开友邦式家庭催泪大团圆 |",
+                "| **保诚（Prudential）** | 港险强心智、主打分红储蓄 | 香港永明金融有限公司标普全球评级 AA（2026-03 由 AA- 上调，展望稳定，核心子公司）· 全球资管底盘（1.60 万亿加元） | 别用收益演示数字硬卷 |",
                 "| **富卫（FWD）** | 年轻化、港味娱乐社交感 | 清透的百年内行（克制、平视、不喧哗） | 禁用网络烂梗与过度港味网红符号 |",
                 "| **宏利（Manulife）** | 加拿大背景、康健/强积金声量强 | 全港每 7 人有 1 位永明客户 · 全港第三大强积金服务商 · 跨境传承生态 | 钉在具体履历与传承视角，勿泛喊口号 |",
             ]
@@ -774,7 +827,7 @@ def build_anonymized_qc_principles() -> str:
             "3. **活动直击 vs 快剪配文分工**：图文直击保留完整事件与议题信息；视频快剪配文保持简短，仅交代理解视频所需的背景并尽快落到一个片中可兑现的看点；快剪脚本须标明可拍画面/景别、花字、候选同期声（标明可随现场素材调整）与配乐方向。",
             "4. **达人「换人检验」与真实场景核对**：多份达人稿须通过换人检验（视角、个人经历与论证不可彼此互换）；脚本描述的现场环节须与实际活动布置一致（勿编造现场不存在的展区）；严格按当轮泛科普/产品边界控制具体产品名与权益表述，保持前后情绪连贯。",
             "5. **品牌论述去绝对化与稳健表达**：撰写品牌积淀时，优先使用「跨越百年的稳健与长期承诺」「时间积淀、稳健实力、客户信任、长期陪伴」等稳健表达，替代易引发过度承诺联想的「百年名企的确定性」。",
-            "6. **严格区分集团历史与香港年限**：保留历史表述时，须分别写清集团创立（1865 年加拿大，逾 160 年）与扎根香港（1892 年香港，逾 130 年 / 2027 年 135 周年），并逐处核对「逾 / 近 / 约」限定词与出处。",
+            "6. **严格区分集团历史与香港年限**：保留历史表述时，须分别写清集团创立（1865 年加拿大蒙特利尔，逾 160 年，现全球总部位于多伦多）与扎根香港（1892 年香港，逾 130 年 / 2027 年 135 周年），并逐处核对「逾 / 近 / 约」限定词与出处；引用标普 AA 评级须明确主体为香港永明金融有限公司（Sun Life Hong Kong Limited）。",
             "7. **报告解读先立真问题并防范数据采集误解**：报告官宣与数据解读在亮出框架前，须先交代原有单一视角的局限（说明问题为何成立）；区分发布方、研究方与品牌案例，正文与图卡同步保留角标和来源，并审慎处理样本量露出，避免引发品牌自行收集用户数据的误解。",
         ]
     )
