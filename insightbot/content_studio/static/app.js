@@ -24,7 +24,7 @@
     try {
       window.localStorage.setItem(GUIDE_STORAGE_KEY, collapsed ? "1" : "0");
     } catch {
-      // Ignore storage quota / private mode errors
+      // Ignore storage errors
     }
   }
 
@@ -42,16 +42,16 @@
     try {
       window.localStorage.setItem(historyStorageKey(), JSON.stringify(items.slice(0, 5)));
     } catch {
-      // Ignore storage quota / private mode errors
+      // Ignore storage errors
     }
   }
 
   const STEP_META = {
     angle: {
       title: "① 找小红书切口",
-      button: "生成 3 个切口",
-      progress: "正在对照高净值受众痛点与历史发帖防撞题，生成 3 个小红书切口，约需 30–45 秒…",
-      expectation: "输入选题卡片、研报摘录或播客笔记（可在下方补充更多背景料）→ 输出 3 个可直接拍板的小红书切口与 6 页内容骨架。",
+      button: "生成小红书切口",
+      progress: "正在对照高净值受众痛点与历史发帖防撞题，按素材厚度拆解 1–4 个切口，约需 30–45 秒…",
+      expectation: "输入选题卡片、深水切片或研报笔记（可在下方补充更多资料）→ 按素材厚度输出 1–4 个有本质差异的小红书切口。",
       sample:
         "【主题】2026 年高净值家庭跨代资产沟通窗口前移\n" +
         "【观察】越来越多 45–55 岁的企业主与专业人士不再等到退休后才谈传承，而是希望在孩子完成学业、步入职场前，先建立清晰的家庭资产架构与风险隔离规则。\n" +
@@ -59,19 +59,26 @@
     },
     draft: {
       title: "② 写 6 页初稿",
-      button: "生成 6 页纯文字初稿",
+      button: "生成纯文字初稿",
       progress: "正在对照品牌语感与合规红线撰写纯文字内容（不含配色排版建议），约需 30–45 秒…",
-      expectation: "输入选定的 1 个切口或核心要点 → 输出标题、6 页纯文字上屏内容、正文、标签、合规脚注与顾问转发语。",
+      expectation: "输入选定的 1 个切口或核心要点 → 输出标题、4–8 页自然节奏纯文字上屏内容、正文、标签、合规脚注与顾问转发语。",
       sample:
         "【选定切口】家族传承第一步不是算收益，而是先厘清「保证与非保证」两张账\n" +
         "【核心读者】35–55 岁高净值家庭决策者\n" +
         "【要点】1) 为什么很多家庭把短期波动和长期安全垫混在一起；2) 看懂保证利益与非保证分红的功能边界；3) 香港永明扎根香港逾 130 年的长期稳健视角（注意明确分红属非保证利益）。",
     },
+    refine: {
+      title: "② 初稿微调",
+      button: "微调这版",
+      progress: "正在按你的指令精准微调局部内容并复核合规红线，约需 25–40 秒…",
+      expectation: "",
+      sample: "",
+    },
     qc: {
       title: "③ 送审前质检",
       button: "开始送审前质检",
       progress: "正在逐句核对 18 条品牌与合规红线并生成可直接替换的改法，约需 30–45 秒…",
-      expectation: "粘贴内稿、外包稿或 KOL 稿 → 输出红/黄/绿灯结论、四维打分、逐句替换改法与合规修订版。",
+      expectation: "粘贴内稿、外包稿或 KOL 稿 → 输出红/黄/绿灯结论、四维打分、逐句替换改法与可一键复制的合规修订版。",
       sample:
         "标题：香港家庭资产规划一定要看的三个真相\n" +
         "正文：永明 1865 年创立于加拿大蒙特利尔，现全球总部位于多伦多；香港永明自 1892 年扎根香港逾 130 年。" +
@@ -92,14 +99,24 @@
     tenant: BOOT.tenant || {},
     user: BOOT.user || null,
     kbStatus: null,
+    leftTab: "seeds", // "seeds" | "deep"
     seeds: [],
     seedsMeta: { available: false, total: 0, strategy_hidden_count: 0 },
     expandedSeeds: new Set(),
     filters: { xhs_column: "", claim_status: "", q: "" },
+    deepSources: [],
+    deepMeta: { available: false, counts: { podcasts: 0, books: 0, total_slices: 0 } },
+    deepFilters: { kind: "", q: "" },
+    expandedDeep: new Set(),
+    mineQueries: {},
+    mineLoading: {},
+    mineResults: {},
     guideCollapsed: loadGuideCollapsed(),
     userMenuOpen: false,
     activeTab: "angle",
     running: false,
+    runningLabel: "",
+    refineInput: "",
     lastResult: null,
     activeHistoryId: "",
     history: loadRecentHistory(),
@@ -139,7 +156,7 @@
     el.textContent = msg;
     el.classList.add("show");
     clearTimeout(showToast._timer);
-    showToast._timer = setTimeout(() => el.classList.remove("show"), 3000);
+    showToast._timer = setTimeout(() => el.classList.remove("show"), 3200);
   }
 
   async function apiFetch(path, opts = {}) {
@@ -287,8 +304,8 @@
           ${errorMsg ? `<div class="login-error">${esc(errorMsg)}</div>` : ""}
           <form id="login-form">
             <div class="field">
-              <label for="username">用户名</label>
-              <input id="username" class="input" type="text" autocomplete="username" required autofocus />
+              <label for="username">公司邮箱</label>
+              <input id="username" class="input" type="text" autocomplete="username" placeholder="例如 annie.shen@yggbi.com" required autofocus />
             </div>
             <div class="field">
               <label for="password">密码</label>
@@ -302,7 +319,7 @@
 
     document.getElementById("login-form").addEventListener("submit", async (e) => {
       e.preventDefault();
-      const username = document.getElementById("username").value.trim();
+      const username = document.getElementById("username").value.trim().toLowerCase();
       const password = document.getElementById("password").value;
       try {
         await apiFetch("/api/auth/login", { method: "POST", body: { username, password } });
@@ -313,7 +330,7 @@
     });
   }
 
-  // ---------------- Seed Helpers ----------------
+  // ---------------- Material Formatting ----------------
   function formatSeedAsMaterial(seed) {
     const lines = [
       `【选题标题】${seed.headline || ""}`,
@@ -346,6 +363,29 @@
     return lines.join("\n");
   }
 
+  function formatSliceAsMaterial(src, slice) {
+    const kindLabel = src.kind === "podcast" ? "播客全文切片" : "经典书单切片";
+    const metaBy = src.show_name || src.author || "";
+    const lines = [
+      `【素材来源】${kindLabel} · ${src.title || ""}${metaBy ? `（${metaBy}）` : ""}`,
+      `【切片主题】${slice.topic_title || ""}`,
+    ];
+    if (slice.xhs_column) lines.push(`【建议栏目】${slice.xhs_column}`);
+    if (slice.core_insight) lines.push(`【核心观点】${slice.core_insight}`);
+    if (Array.isArray(slice.quotes) && slice.quotes.length) {
+      lines.push("【代表性原话 / 表达】");
+      slice.quotes.forEach((q) => lines.push(`- 「${q}」`));
+    }
+    if (Array.isArray(slice.data_points) && slice.data_points.length) {
+      lines.push("【可引用事实与数据】");
+      slice.data_points.forEach((d) => lines.push(`- ${d}`));
+    }
+    if (slice.xhs_angle_hint) lines.push(`【延展方向参考】${slice.xhs_angle_hint}`);
+    if (slice.compliance_watchout) lines.push(`【合规注意】${slice.compliance_watchout}`);
+    return lines.join("\n");
+  }
+
+  // ---------------- Data Loaders ----------------
   async function loadKbStatus() {
     try {
       state.kbStatus = await apiFetch("/api/kb/status");
@@ -369,7 +409,24 @@
         filtered_total: data.filtered_total ?? state.seeds.length,
         strategy_hidden_count: data.strategy_hidden_count || 0,
       };
-      renderSeedsList();
+      if (state.leftTab === "seeds") renderLeftPaneContent();
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
+  async function loadDeepSources() {
+    const qs = new URLSearchParams();
+    if (state.deepFilters.kind) qs.set("kind", state.deepFilters.kind);
+    if (state.deepFilters.q) qs.set("q", state.deepFilters.q);
+    try {
+      const data = await apiFetch(`/api/deep-sources?${qs.toString()}`);
+      state.deepSources = data.sources || [];
+      state.deepMeta = {
+        available: !!data.available,
+        counts: data.counts || { podcasts: 0, books: 0, total_slices: 0 },
+      };
+      if (state.leftTab === "deep") renderLeftPaneContent();
     } catch (err) {
       showToast(err.message);
     }
@@ -395,6 +452,31 @@
     }
   }
 
+  async function mineDeepSource(src) {
+    const sid = src.source_id;
+    const query = (state.mineQueries[sid] || "").trim();
+    if (!query) {
+      showToast("请先输入想在这期播客里深挖的话题或问题");
+      return;
+    }
+    state.mineLoading[sid] = true;
+    renderLeftPaneContent();
+    try {
+      const data = await apiFetch(`/api/deep-sources/${encodeURIComponent(sid)}/mine`, {
+        method: "POST",
+        body: { query },
+      });
+      state.mineResults[sid] = data;
+      showToast("已从播客全文提取相关观点与原话");
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      state.mineLoading[sid] = false;
+      renderLeftPaneContent();
+    }
+  }
+
+  // ---------------- Step Handoffs & Workflows ----------------
   function sendSeedToAngle(seed) {
     state.forms.angle.source_text = formatSeedAsMaterial(seed);
     state.activeTab = "angle";
@@ -410,6 +492,44 @@
     state.activeTab = "draft";
     renderRightPane();
     showToast("已带入 ② 写 6 页初稿");
+  }
+
+  function sendSliceToAngle(src, slice) {
+    state.forms.angle.source_text = formatSliceAsMaterial(src, slice);
+    state.activeTab = "angle";
+    renderRightPane();
+    showToast("已将深水切片带入 ① 找小红书切口");
+  }
+
+  function sendMinedToAngle(src, mined) {
+    const text = [
+      `【播客全文定向深挖】${mined.title || src.title || ""}${mined.show_name ? `（${mined.show_name}）` : ""}`,
+      `【深挖话题】${mined.query || ""}`,
+      "",
+      mined.extracted_markdown || "",
+    ].join("\n");
+    state.forms.angle.source_text = text;
+    state.activeTab = "angle";
+    renderRightPane();
+    showToast("已将深挖出的播客干货送入 ① 找小红书切口");
+  }
+
+  function sendSingleAngleToDraft(angle) {
+    const rawSource = (state.forms.angle.source_text || "").trim();
+    const parts = [
+      `【选定切口 ${angle.index}】${angle.title}`,
+      angle.body || "",
+    ];
+    if (rawSource) {
+      parts.push("\n---\n【原始事实参考（请严格依据此处事实，不编造新数字）】\n" + rawSource);
+    }
+    state.forms.draft.brief_text = parts.join("\n\n");
+    if (angle.column && (state.tenant.columns || []).includes(angle.column)) {
+      state.forms.draft.column = angle.column;
+    }
+    state.activeTab = "draft";
+    renderRightPane();
+    showToast(`已带入「切口 ${angle.index}」与原始事实，可直接生成初稿`);
   }
 
   function chainAngleToDraft() {
@@ -451,6 +571,7 @@
       ? Object.assign({ pages: 6 }, state.forms.draft)
       : Object.assign({}, state.forms[wf]);
     state.running = true;
+    state.runningLabel = STEP_META[wf]?.progress || "正在生成纯文字内容，约需 30–45 秒…";
     renderRightPane();
     try {
       const res = await apiFetch(`/api/run/${wf}`, { method: "POST", body: payload });
@@ -461,11 +582,46 @@
       showToast(err.message);
     } finally {
       state.running = false;
+      state.runningLabel = "";
       renderRightPane();
     }
   }
 
-  // ---------------- Renderers ----------------
+  async function runRefineCurrentDraft() {
+    if (state.running || !state.lastResult || !state.lastResult.markdown) return;
+    const instruction = (state.refineInput || "").trim();
+    if (!instruction) {
+      showToast("请先输入想怎么微调这版初稿");
+      return;
+    }
+    state.running = true;
+    state.runningLabel = STEP_META.refine.progress;
+    renderRightPane();
+    try {
+      const res = await apiFetch("/api/run/refine", {
+        method: "POST",
+        body: {
+          current_draft: state.lastResult.markdown,
+          instruction,
+          column: state.forms.draft.column || "",
+          content_type: state.forms.draft.content_type || "刊物图文",
+          source_context: state.forms.draft.brief_text || "",
+        },
+      });
+      state.lastResult = res;
+      state.refineInput = "";
+      pushHistory(res);
+      showToast("初稿微调已完成并复核合规红线");
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      state.running = false;
+      state.runningLabel = "";
+      renderRightPane();
+    }
+  }
+
+  // ---------------- Left Pane Renderer (Seeds + Deep Sources) ----------------
   function renderKbWarningBanner() {
     const slot = document.getElementById("kb-alert-slot");
     if (!slot) return;
@@ -477,22 +633,103 @@
     slot.innerHTML = `<div class="kb-alert-strip">提醒：${esc(kb.warning || "品牌知识库部分文件尚未同步，事实数字请以人工复核为准。")}</div>`;
   }
 
-  function renderSeedsList() {
-    const listEl = document.getElementById("seeds-list");
-    const countEl = document.getElementById("seeds-count");
-    if (!listEl) return;
-    if (countEl) {
-      countEl.textContent = state.seedsMeta.available
+  function renderLeftPaneContent() {
+    const container = document.getElementById("left-pane-body");
+    if (!container) return;
+    const cols = state.tenant.columns || [];
+
+    if (state.leftTab === "seeds") {
+      const countText = state.seedsMeta.available
         ? `显示 ${state.seeds.length} / 共 ${state.seedsMeta.total} 条`
         : "暂无简报选题";
+
+      container.innerHTML = `
+        <div class="pane-header">
+          <div class="pane-meta">${esc(countText)}</div>
+          <button type="button" id="btn-refresh-left" class="btn btn-sm">刷新</button>
+        </div>
+        <div class="filter-bar">
+          <input id="filter-q" class="input" type="search" value="${esc(state.filters.q)}" placeholder="搜索选题标题或关键词…" />
+          <div class="filter-row-2">
+            <select id="filter-col" class="select" aria-label="按栏目筛选">
+              <option value="">全部栏目</option>
+              ${cols.map((c) => `<option value="${esc(c)}" ${state.filters.xhs_column === c ? "selected" : ""}>${esc(c)}</option>`).join("")}
+            </select>
+            <select id="filter-claim" class="select" aria-label="按认领状态筛选">
+              <option value="" ${state.filters.claim_status === "" ? "selected" : ""}>全部认领状态</option>
+              <option value="unclaimed" ${state.filters.claim_status === "unclaimed" ? "selected" : ""}>未认领</option>
+              <option value="mine" ${state.filters.claim_status === "mine" ? "selected" : ""}>我认领的</option>
+            </select>
+          </div>
+        </div>
+        <div id="seeds-list" class="seeds-list"></div>
+      `;
+
+      document.getElementById("btn-refresh-left").addEventListener("click", loadSeeds);
+      let searchTimer = null;
+      document.getElementById("filter-q").addEventListener("input", (e) => {
+        state.filters.q = e.target.value;
+        clearTimeout(searchTimer);
+        searchTimer = setTimeout(loadSeeds, 220);
+      });
+      document.getElementById("filter-col").addEventListener("change", (e) => {
+        state.filters.xhs_column = e.target.value;
+        loadSeeds();
+      });
+      document.getElementById("filter-claim").addEventListener("change", (e) => {
+        state.filters.claim_status = e.target.value;
+        loadSeeds();
+      });
+      renderSeedsCards();
+      return;
     }
+
+    // Deep Sources Library tab
+    const c = state.deepMeta.counts || { podcasts: 0, books: 0, total_slices: 0 };
+    const deepCountText = state.deepMeta.available
+      ? `播客 ${c.podcasts} 期 · 书单 ${c.books} 本 · 共 ${c.total_slices} 个切片`
+      : "深水素材库暂未生成";
+
+    container.innerHTML = `
+      <div class="pane-header">
+        <div class="pane-meta">${esc(deepCountText)}</div>
+        <button type="button" id="btn-refresh-left" class="btn btn-sm">刷新</button>
+      </div>
+      <div class="filter-bar">
+        <input id="deep-filter-q" class="input" type="search" value="${esc(state.deepFilters.q)}" placeholder="搜索播客、书名或切片主题…" />
+        <select id="deep-filter-kind" class="select" aria-label="按素材类型筛选">
+          <option value="" ${state.deepFilters.kind === "" ? "selected" : ""}>全部类型（播客全文 + 经典书单）</option>
+          <option value="podcast" ${state.deepFilters.kind === "podcast" ? "selected" : ""}>播客全文</option>
+          <option value="book" ${state.deepFilters.kind === "book" ? "selected" : ""}>经典书单</option>
+        </select>
+      </div>
+      <div id="deep-list" class="seeds-list"></div>
+    `;
+
+    document.getElementById("btn-refresh-left").addEventListener("click", loadDeepSources);
+    let deepTimer = null;
+    document.getElementById("deep-filter-q").addEventListener("input", (e) => {
+      state.deepFilters.q = e.target.value;
+      clearTimeout(deepTimer);
+      deepTimer = setTimeout(loadDeepSources, 220);
+    });
+    document.getElementById("deep-filter-kind").addEventListener("change", (e) => {
+      state.deepFilters.kind = e.target.value;
+      loadDeepSources();
+    });
+    renderDeepCards();
+  }
+
+  function renderSeedsCards() {
+    const listEl = document.getElementById("seeds-list");
+    if (!listEl) return;
     if (!state.seeds.length) {
       listEl.innerHTML = `
         <div class="empty-state">
           <div style="font-weight:600;color:var(--teal);margin-bottom:6px;">
             ${state.seedsMeta.available ? "没有符合当前筛选的选题" : "暂时没有可展示的简报选题"}
           </div>
-          <div>您也可以直接在右侧粘贴研报、播客或初稿开始工作。</div>
+          <div>您也可以切换到「深水素材库」，或直接在右侧粘贴材料开始工作。</div>
         </div>
       `;
       return;
@@ -557,7 +794,7 @@
       card.querySelector('[data-act="toggle"]').addEventListener("click", () => {
         if (state.expandedSeeds.has(sid)) state.expandedSeeds.delete(sid);
         else state.expandedSeeds.add(sid);
-        renderSeedsList();
+        renderSeedsCards();
       });
       card.querySelector('[data-act="claim"]').addEventListener("click", () => toggleClaim(seed));
       card.querySelector('[data-act="angle"]').addEventListener("click", () => sendSeedToAngle(seed));
@@ -568,6 +805,124 @@
     });
   }
 
+  function renderDeepCards() {
+    const listEl = document.getElementById("deep-list");
+    if (!listEl) return;
+    if (!state.deepSources.length) {
+      listEl.innerHTML = `
+        <div class="empty-state">
+          <div style="font-weight:600;color:var(--teal);margin-bottom:6px;">
+            ${state.deepMeta.available ? "没有符合当前筛选的深水素材" : "暂无播客全文或书单切片"}
+          </div>
+          <div>播客全文与书单更新后会自动出现在这里，支持一鱼多吃与按话题深挖。</div>
+        </div>
+      `;
+      return;
+    }
+
+    listEl.innerHTML = state.deepSources.map((src) => {
+      const sid = src.source_id;
+      const isPodcast = src.kind === "podcast";
+      const expanded = state.expandedDeep.has(sid);
+      const slices = Array.isArray(src.slices) ? src.slices : [];
+      const subline = isPodcast ? (src.show_name || "") : (src.author || "");
+      const mined = state.mineResults[sid];
+      const mining = !!state.mineLoading[sid];
+
+      return `
+        <article class="seed-card" data-deep-id="${esc(sid)}">
+          <div class="seed-pills">
+            <span class="pill ${isPodcast ? "pill-podcast" : "pill-book"}">${isPodcast ? "播客全文" : "经典书单"}</span>
+            ${src.xhs_column ? `<span class="pill pill-column">${esc(src.xhs_column)}</span>` : ""}
+            <span class="pill pill-unclaimed">${slices.length} 个切片</span>
+          </div>
+          <button type="button" class="seed-headline-btn" data-act="toggle-deep" aria-expanded="${expanded ? "true" : "false"}">
+            <span>${esc(src.title)}</span>
+            <span class="seed-chevron">${expanded ? "收起 ▴" : "展开切片 ▾"}</span>
+          </button>
+          ${subline ? `<div style="font-size:12px;color:var(--ink-muted);margin-bottom:6px;">${esc(subline)}</div>` : ""}
+          ${!expanded && src.summary ? `<div class="seed-angle-line" title="${esc(src.summary)}">${esc(src.summary)}</div>` : ""}
+          ${expanded ? `
+            <div class="seed-expanded">
+              ${src.summary ? `<div style="margin-bottom:8px;">${esc(src.summary)}</div>` : ""}
+              ${isPodcast && src.has_full_transcript ? `
+                <div class="mine-box">
+                  <div class="mine-label">按话题深挖这期全文</div>
+                  <div class="mine-row">
+                    <input type="text" class="input" data-act="mine-input" value="${esc(state.mineQueries[sid] || "")}" placeholder="例：关于子女教育金或长寿现金流怎么说？" />
+                    <button type="button" class="btn btn-sm btn-primary" data-act="mine-run" ${mining ? "disabled" : ""}>${mining ? "深挖中…" : "深挖"}</button>
+                  </div>
+                  ${mined ? `
+                    <div class="mine-result">
+                      <div class="output-body" style="padding:4px 0;font-size:12.5px;">${renderMarkdown(mined.extracted_markdown)}</div>
+                      <div style="margin-top:8px;display:flex;justify-content:flex-end;">
+                        <button type="button" class="btn btn-sm btn-primary" data-act="mine-send">把挖出的料送入 ① 找切口 →</button>
+                      </div>
+                    </div>
+                  ` : ""}
+                </div>
+              ` : ""}
+              <div class="slice-list">
+                ${slices.map((sl, idx) => `
+                  <div class="slice-item" data-slice-idx="${idx}">
+                    <div class="slice-head">
+                      <span class="slice-title">${esc(sl.topic_title || `切片 ${idx + 1}`)}</span>
+                      ${sl.xhs_column ? `<span class="pill pill-column">${esc(sl.xhs_column)}</span>` : ""}
+                    </div>
+                    ${sl.core_insight ? `<div class="slice-insight">${esc(sl.core_insight)}</div>` : ""}
+                    ${Array.isArray(sl.quotes) && sl.quotes.length ? `<div class="slice-quote">「${esc(sl.quotes[0])}」</div>` : ""}
+                    <div style="display:flex;justify-content:flex-end;margin-top:6px;">
+                      <button type="button" class="btn btn-sm btn-gold" data-act="use-slice" data-slice-idx="${idx}">用这个切片找切口 →</button>
+                    </div>
+                  </div>
+                `).join("")}
+              </div>
+            </div>
+          ` : ""}
+        </article>
+      `;
+    }).join("");
+
+    listEl.querySelectorAll("[data-deep-id]").forEach((card) => {
+      const sid = card.getAttribute("data-deep-id");
+      const src = state.deepSources.find((x) => x.source_id === sid);
+      if (!src) return;
+      card.querySelector('[data-act="toggle-deep"]').addEventListener("click", () => {
+        if (state.expandedDeep.has(sid)) state.expandedDeep.delete(sid);
+        else state.expandedDeep.add(sid);
+        renderDeepCards();
+      });
+      const mineInput = card.querySelector('[data-act="mine-input"]');
+      if (mineInput) {
+        mineInput.addEventListener("input", (e) => {
+          state.mineQueries[sid] = e.target.value;
+        });
+        mineInput.addEventListener("keydown", (e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            mineDeepSource(src);
+          }
+        });
+      }
+      const mineBtn = card.querySelector('[data-act="mine-run"]');
+      if (mineBtn) {
+        mineBtn.addEventListener("click", () => mineDeepSource(src));
+      }
+      const mineSendBtn = card.querySelector('[data-act="mine-send"]');
+      if (mineSendBtn && state.mineResults[sid]) {
+        mineSendBtn.addEventListener("click", () => sendMinedToAngle(src, state.mineResults[sid]));
+      }
+      card.querySelectorAll('[data-act="use-slice"]').forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const idx = Number(btn.getAttribute("data-slice-idx"));
+          const slice = (src.slices || [])[idx];
+          if (slice) sendSliceToAngle(src, slice);
+        });
+      });
+    });
+  }
+
+  // ---------------- Right Pane Output & Forms ----------------
   function renderLintBox(lint, rewriteAttempted = false) {
     if (!lint) return "";
     const labels = {
@@ -623,7 +978,7 @@
       ? `
         <div class="progress-card" role="status" aria-live="polite">
           <span class="progress-dot"></span>
-          <span>${esc(STEP_META[state.activeTab]?.progress || "正在生成纯文字内容，约需 30–45 秒…")}</span>
+          <span>${esc(state.runningLabel || STEP_META[state.activeTab]?.progress || "正在生成纯文字内容，约需 30–45 秒…")}</span>
         </div>
       `
       : "";
@@ -633,7 +988,7 @@
       outEl.innerHTML = `${progressHtml}${historyHtml}
         <div class="empty-state">
           <div style="font-weight:600;color:var(--teal);margin-bottom:6px;">准备好开始写作了</div>
-          <div>从左侧点「开始写这题 →」，或直接点击上方「填入示例试一下」体验完整流程。</div>
+          <div>从左侧挑一条选题或深水切片，或点击上方「填入示例试一下」体验完整流程。</div>
         </div>
       `;
       bindHistoryChips(outEl);
@@ -642,19 +997,66 @@
 
     const stepTitle = STEP_META[res.workflow]?.title || res.workflow;
     const verdictLabel = { RED: "红灯拦截", YELLOW: "黄灯提醒", GREEN: "绿灯通过" }[res.final_verdict] || "";
+    const hasAngles = res.workflow === "angle" && Array.isArray(res.angles) && res.angles.length > 0;
+    const isDraftLike = res.workflow === "draft" || res.workflow === "refine";
+    const hasRevisedDraft = res.workflow === "qc" && typeof res.revised_draft === "string" && res.revised_draft.trim().length > 0;
 
+    // Toolbar copy buttons
+    const toolbarButtonsHtml = hasRevisedDraft
+      ? `
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button type="button" id="btn-copy-revised" class="btn btn-sm btn-primary">只复制合规修订版</button>
+          <button type="button" id="btn-copy-md" class="btn btn-sm">复制完整质检报告</button>
+        </div>
+      `
+      : `<button type="button" id="btn-copy-md" class="btn btn-sm btn-primary">一键复制</button>`;
+
+    // Selectable per-angle cards for ①
+    const angleCardsHtml = hasAngles
+      ? `
+        <div class="angle-cards-section">
+          <div class="angle-cards-title">单选 1 个切口，连同原始事实直接送去写初稿</div>
+          <div class="angle-cards-grid">
+            ${res.angles.map((a, idx) => `
+              <div class="angle-pick-card">
+                <div class="angle-pick-meta">
+                  <div style="display:flex;align-items:center;gap:6px;">
+                    <span class="pill pill-podcast">切口 ${esc(a.index)}</span>
+                    ${a.column ? `<span class="pill pill-column">${esc(a.column)}</span>` : ""}
+                  </div>
+                  <div class="angle-pick-name">${esc(a.title)}</div>
+                </div>
+                <button type="button" class="btn btn-sm btn-primary" data-pick-angle="${idx}" style="flex-shrink:0;">用这个切口写初稿 →</button>
+              </div>
+            `).join("")}
+          </div>
+        </div>
+      `
+      : "";
+
+    // Single-line refine bar for ② draft / refine
+    const refineBarHtml = isDraftLike
+      ? `
+        <div class="refine-bar">
+          <input id="input-refine-draft" class="input" type="text" value="${esc(state.refineInput)}" placeholder="想局部怎么调？（例：P3 更口语一点 / 标题换 3 个更有悬念的）" ${state.running ? "disabled" : ""} />
+          <button type="button" id="btn-run-refine" class="btn btn-gold" ${state.running ? "disabled" : ""}>微调这版</button>
+        </div>
+      `
+      : "";
+
+    // Bottom step-chaining footer
     let chainFooterHtml = "";
-    if (res.workflow === "angle") {
+    if (res.workflow === "angle" && !hasAngles) {
       chainFooterHtml = `
         <div class="output-chain-footer">
           <span class="chain-hint">挑好最满意的 1 个切口后，可直接带去下一步成稿</span>
           <button type="button" id="btn-chain-next" class="btn btn-primary">带着切口去 ② 写 6 页初稿 →</button>
         </div>
       `;
-    } else if (res.workflow === "draft") {
+    } else if (isDraftLike) {
       chainFooterHtml = `
         <div class="output-chain-footer">
-          <span class="chain-hint">初稿完成后，建议送审前先过一遍红线与语感质检</span>
+          <span class="chain-hint">初稿满意后，建议送审前先过一遍红线与语感质检</span>
           <button type="button" id="btn-chain-next" class="btn btn-primary">送去 ③ 做送审前质检 →</button>
         </div>
       `;
@@ -667,32 +1069,71 @@
       <div class="output-card">
         <div class="output-toolbar">
           <span class="output-meta">${esc(stepTitle)}${verdictLabel ? ` · ${esc(verdictLabel)}` : ""}</span>
-          <button type="button" id="btn-copy-md" class="btn btn-sm btn-primary">一键复制</button>
+          ${toolbarButtonsHtml}
         </div>
+        ${angleCardsHtml}
         <div class="output-body">${renderMarkdown(res.markdown)}</div>
+        ${refineBarHtml}
         ${chainFooterHtml}
       </div>
     `;
 
     bindHistoryChips(outEl);
 
+    const copyRevisedBtn = document.getElementById("btn-copy-revised");
+    if (copyRevisedBtn) {
+      copyRevisedBtn.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(res.revised_draft || "");
+          showToast("已复制合规修订版，可直接送审");
+        } catch {
+          showToast("复制失败，请手动选中复制");
+        }
+      });
+    }
+
     const copyBtn = document.getElementById("btn-copy-md");
     if (copyBtn) {
       copyBtn.addEventListener("click", async () => {
         try {
           await navigator.clipboard.writeText(res.markdown || "");
-          showToast("已复制到剪贴板");
+          showToast(hasRevisedDraft ? "已复制完整质检报告" : "已复制到剪贴板");
         } catch {
           showToast("复制失败，请手动选中文本复制");
         }
       });
     }
 
+    outEl.querySelectorAll("[data-pick-angle]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const idx = Number(btn.getAttribute("data-pick-angle"));
+        const picked = (res.angles || [])[idx];
+        if (picked) sendSingleAngleToDraft(picked);
+      });
+    });
+
+    const refineInput = document.getElementById("input-refine-draft");
+    if (refineInput) {
+      refineInput.addEventListener("input", (e) => {
+        state.refineInput = e.target.value;
+      });
+      refineInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          runRefineCurrentDraft();
+        }
+      });
+    }
+    const refineBtn = document.getElementById("btn-run-refine");
+    if (refineBtn) {
+      refineBtn.addEventListener("click", runRefineCurrentDraft);
+    }
+
     const chainBtn = document.getElementById("btn-chain-next");
     if (chainBtn) {
       chainBtn.addEventListener("click", () => {
         if (res.workflow === "angle") chainAngleToDraft();
-        else if (res.workflow === "draft") chainDraftToQc();
+        else if (isDraftLike) chainDraftToQc();
       });
     }
   }
@@ -721,15 +1162,15 @@
         <div class="guide-grid">
           <button type="button" class="guide-card" data-jump="angle">
             <div class="guide-card-step">① 找小红书切口</div>
-            <div class="guide-card-desc">有选题或研报，想拆出 3 个角度和 6 页骨架</div>
+            <div class="guide-card-desc">有选题或播客切片，想按料厚度拆出 1–4 个角度</div>
           </button>
           <button type="button" class="guide-card" data-jump="draft">
             <div class="guide-card-step">② 写 6 页初稿</div>
-            <div class="guide-card-desc">定好切口了，要出 6 页纯文字和正文底稿</div>
+            <div class="guide-card-desc">定好切口了，出纯文字底稿，还可一句话局部微调</div>
           </button>
           <button type="button" class="guide-card" data-jump="qc">
             <div class="guide-card-step">③ 送审前质检</div>
-            <div class="guide-card-desc">内稿、外包稿或达人稿，发客户前查红线</div>
+            <div class="guide-card-desc">内稿、外包稿或达人稿，发客户前查 18 条红线</div>
           </button>
           <button type="button" class="guide-card" data-jump="interview">
             <div class="guide-card-step">辅助：约采提纲</div>
@@ -749,8 +1190,8 @@
     if (state.activeTab === "angle") {
       return `
         <div class="field">
-          <label for="f-angle-text">选题素材或行业资料（可直接补写你手头的研报摘录或案例，料越厚切口越扎实）</label>
-          <textarea id="f-angle-text" class="textarea" placeholder="从左侧点「开始写这题 →」带入，或直接粘贴任意研报、播客笔记、客户需求...">${esc(state.forms.angle.source_text)}</textarea>
+          <label for="f-angle-text">选题素材或深水切片（可直接补写你手头的研报摘录或案例，料越厚切口越扎实）</label>
+          <textarea id="f-angle-text" class="textarea" placeholder="从左侧点「开始写这题 →」或「用这个切片找切口 →」带入，或直接粘贴任意研报、播客笔记...">${esc(state.forms.angle.source_text)}</textarea>
         </div>
       `;
     }
@@ -774,7 +1215,7 @@
         </div>
         <div class="field">
           <label for="f-draft-text">选定的切口或核心要点（仅产出纯文字底稿，自动过合规检查）</label>
-          <textarea id="f-draft-text" class="textarea" placeholder="粘贴 ① 中选定的 1 个切口方案，或直接写下本次要表达的核心要点...">${esc(f.brief_text)}</textarea>
+          <textarea id="f-draft-text" class="textarea" placeholder="点 ① 切口卡片「用这个切口写初稿 →」自动带入，或直接写下本次要表达的核心要点...">${esc(f.brief_text)}</textarea>
         </div>
       `;
     }
@@ -937,9 +1378,29 @@
     renderOutputArea();
   }
 
+  function renderLeftTabsBar() {
+    const el = document.getElementById("left-tabs-bar");
+    if (!el) return;
+    el.innerHTML = `
+      <button type="button" class="left-tab-btn ${state.leftTab === "seeds" ? "active" : ""}" data-left-tab="seeds">本周选题</button>
+      <button type="button" class="left-tab-btn ${state.leftTab === "deep" ? "active" : ""}" data-left-tab="deep">深水素材库（播客/书单）</button>
+    `;
+    el.querySelectorAll(".left-tab-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const next = btn.getAttribute("data-left-tab") || "seeds";
+        if (state.leftTab === next) return;
+        state.leftTab = next;
+        renderLeftTabsBar();
+        renderLeftPaneContent();
+        if (next === "deep" && !state.deepMeta.available) {
+          loadDeepSources();
+        }
+      });
+    });
+  }
+
   function renderWorkbench() {
     const app = document.getElementById("app");
-    const cols = state.tenant.columns || [];
     const userLabel = (state.user && (state.user.display_name || state.user.username)) || "成员";
 
     app.innerHTML = `
@@ -967,28 +1428,8 @@
 
       <main class="workbench">
         <section class="pane pane-left">
-          <div class="pane-header">
-            <div>
-              <h2 class="pane-title">本周可发选题</h2>
-              <div id="seeds-count" class="pane-meta">正在加载…</div>
-            </div>
-            <button type="button" id="btn-refresh-seeds" class="btn btn-sm">刷新</button>
-          </div>
-          <div class="filter-bar">
-            <input id="filter-q" class="input" type="search" placeholder="搜索选题标题或关键词…" />
-            <div class="filter-row-2">
-              <select id="filter-col" class="select" aria-label="按栏目筛选">
-                <option value="">全部栏目</option>
-                ${cols.map((c) => `<option value="${esc(c)}">${esc(c)}</option>`).join("")}
-              </select>
-              <select id="filter-claim" class="select" aria-label="按认领状态筛选">
-                <option value="">全部认领状态</option>
-                <option value="unclaimed">未认领</option>
-                <option value="mine">我认领的</option>
-              </select>
-            </div>
-          </div>
-          <div id="seeds-list" class="seeds-list"></div>
+          <div id="left-tabs-bar" class="left-tabs"></div>
+          <div id="left-pane-body" style="display:flex;flex-direction:column;flex:1;min-height:0;"></div>
         </section>
 
         <section id="right-pane" class="pane pane-right"></section>
@@ -1035,26 +1476,12 @@
       }
     });
 
-    document.getElementById("btn-refresh-seeds").addEventListener("click", loadSeeds);
-
-    let searchTimer = null;
-    document.getElementById("filter-q").addEventListener("input", (e) => {
-      state.filters.q = e.target.value;
-      clearTimeout(searchTimer);
-      searchTimer = setTimeout(loadSeeds, 220);
-    });
-    document.getElementById("filter-col").addEventListener("change", (e) => {
-      state.filters.xhs_column = e.target.value;
-      loadSeeds();
-    });
-    document.getElementById("filter-claim").addEventListener("change", (e) => {
-      state.filters.claim_status = e.target.value;
-      loadSeeds();
-    });
-
+    renderLeftTabsBar();
+    renderLeftPaneContent();
     renderRightPane();
     loadKbStatus();
     loadSeeds();
+    loadDeepSources();
   }
 
   if (state.mode === "app") {

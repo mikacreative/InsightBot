@@ -323,7 +323,14 @@ def load_seeds(
     c_filter = xhs_column.strip()
     cs_filter = claim_status.strip().lower()
     q_filter = q.strip().lower()
-    my_identities = {x.strip().lower() for x in (claimed_by_user, claimed_by_display) if x and x.strip()}
+    my_identities: set[str] = set()
+    for raw_id in (claimed_by_user, claimed_by_display):
+        norm = (raw_id or "").strip().lower()
+        if not norm:
+            continue
+        my_identities.add(norm)
+        if "@" in norm:
+            my_identities.add(norm.split("@", 1)[0])
 
     eligible_pool: list[dict[str, Any]] = []
     strategy_hidden_count = 0
@@ -350,11 +357,14 @@ def load_seeds(
         if cs_filter == "mine":
             if status_val != "claimed" or not my_identities:
                 continue
-            claimer_vals = {
-                str(claim_obj.get("claimed_by") or "").strip().lower(),
-                str(claim_obj.get("claimed_by_user") or "").strip().lower(),
-            }
-            claimer_vals.discard("")
+            claimer_vals: set[str] = set()
+            for raw_c in (claim_obj.get("claimed_by"), claim_obj.get("claimed_by_user")):
+                c_norm = str(raw_c or "").strip().lower()
+                if not c_norm:
+                    continue
+                claimer_vals.add(c_norm)
+                if "@" in c_norm:
+                    claimer_vals.add(c_norm.split("@", 1)[0])
             if not (claimer_vals & my_identities):
                 continue
         if q_filter:
@@ -473,6 +483,106 @@ def claim_seed(
     _atomic_write_json(seeds_path, seeds_payload)
 
     return matched_seed
+
+
+# ---------------- Deep Sources Library (Podcasts + Book Pool) ----------------
+
+
+def load_deep_sources(
+    tenant: TenantConfig,
+    *,
+    kind: str = "",
+    q: str = "",
+) -> dict[str, Any]:
+    """Load exports/deep_sources.json (podcasts & curated books with editorial slices)."""
+    path = tenant.project_state_dir / "exports" / "deep_sources.json"
+    empty_payload = {
+        "project_id": tenant.tenant_id,
+        "updated_at": "",
+        "available": False,
+        "counts": {"podcasts": 0, "books": 0, "total_slices": 0},
+        "sources": [],
+    }
+    if not path.is_file():
+        return empty_payload
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return empty_payload
+    if not isinstance(raw, dict):
+        return empty_payload
+
+    all_sources = raw.get("sources") if isinstance(raw.get("sources"), list) else []
+    k_filter = kind.strip().lower()
+    q_filter = q.strip().lower()
+
+    filtered: list[dict[str, Any]] = []
+    for src in all_sources:
+        if not isinstance(src, dict):
+            continue
+        if k_filter in ("podcast", "book") and str(src.get("kind") or "").strip().lower() != k_filter:
+            continue
+        if q_filter:
+            slices = src.get("slices") if isinstance(src.get("slices"), list) else []
+            slice_blob = " ".join(
+                " ".join(
+                    [
+                        str(sl.get("topic_title") or ""),
+                        str(sl.get("core_insight") or ""),
+                        str(sl.get("xhs_column") or ""),
+                        str(sl.get("xhs_angle_hint") or ""),
+                        " ".join(str(x) for x in (sl.get("quotes") or [])),
+                        " ".join(str(x) for x in (sl.get("data_points") or [])),
+                    ]
+                )
+                for sl in slices
+                if isinstance(sl, dict)
+            )
+            haystack = " ".join(
+                [
+                    str(src.get("title") or ""),
+                    str(src.get("author") or ""),
+                    str(src.get("show_name") or ""),
+                    str(src.get("summary") or ""),
+                    str(src.get("pillar") or ""),
+                    str(src.get("xhs_column") or ""),
+                    slice_blob,
+                ]
+            ).lower()
+            if q_filter not in haystack:
+                continue
+        filtered.append(src)
+
+    counts_raw = raw.get("counts") if isinstance(raw.get("counts"), dict) else {}
+    podcasts_cnt = int(counts_raw.get("podcasts", sum(1 for s in all_sources if isinstance(s, dict) and s.get("kind") == "podcast")))
+    books_cnt = int(counts_raw.get("books", sum(1 for s in all_sources if isinstance(s, dict) and s.get("kind") == "book")))
+    total_slices = int(
+        counts_raw.get(
+            "total_slices",
+            sum(len(s.get("slices") or []) for s in all_sources if isinstance(s, dict)),
+        )
+    )
+    return {
+        "project_id": str(raw.get("project_id") or tenant.tenant_id),
+        "updated_at": str(raw.get("updated_at") or ""),
+        "available": True,
+        "counts": {"podcasts": podcasts_cnt, "books": books_cnt, "total_slices": total_slices},
+        "total": len(all_sources),
+        "filtered_total": len(filtered),
+        "sources": filtered,
+    }
+
+
+def find_deep_source(tenant: TenantConfig, source_id: str) -> dict[str, Any] | None:
+    """Look up a single DeepSource by source_id inside exports/deep_sources.json."""
+    target = (source_id or "").strip()
+    if not target:
+        return None
+    data = load_deep_sources(tenant)
+    for src in data.get("sources") or []:
+        if isinstance(src, dict) and str(src.get("source_id") or "").strip() == target:
+            return src
+    return None
 
 
 # ---------------- On-the-Fly Sanitized External Brief Zip ----------------

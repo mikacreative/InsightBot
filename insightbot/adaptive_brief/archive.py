@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from . import delivery as brief_delivery
+from .deep_sources import rebuild_deep_sources
 from .models import BriefPackage, load_memory, load_profile, now_cst_iso
 from .synthesizer import classify_seed_eligibility
 
@@ -403,8 +404,10 @@ def rebuild_archive_and_exports(
     publish_web: bool = False,
     verify_public_url: bool = True,
     archive_url: str = "",
+    refresh_deep_sources_llm: bool = False,
+    podcast_cache_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Rebuild `exports/seeds_latest.json`, monthly `exports/seeds_YYYYMM.json`, and `<project_id>-archive.html`."""
+    """Rebuild `exports/seeds_latest.json`, monthly `exports/seeds_YYYYMM.json`, `deep_sources.json`, and `<project_id>-archive.html`."""
     profile = load_profile(pdir)
     project_id = str(profile.get("project_id") or pdir.name)
     display_name = str(profile.get("display_name") or project_id)
@@ -464,12 +467,19 @@ def rebuild_archive_and_exports(
         )
         monthly_paths.append(str(m_path))
 
+    deep_sources_path = rebuild_deep_sources(
+        pdir,
+        cache_dir=podcast_cache_dir,
+        allow_llm=refresh_deep_sources_llm,
+    )
+
     return {
         "project_id": project_id,
         "total_seeds": len(seeds),
         "latest_count": len(latest_payload["seeds"]),
         "latest_json": str(latest_path),
         "monthly_jsons": monthly_paths,
+        "deep_sources_json": str(deep_sources_path),
         "local_archive_html": str(local_archive_path),
         "archive_url": resolved_archive_url,
     }

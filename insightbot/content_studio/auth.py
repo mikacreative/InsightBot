@@ -18,6 +18,7 @@ import hmac
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import time
 from typing import Any
@@ -25,6 +26,7 @@ from zoneinfo import ZoneInfo
 
 TZ = ZoneInfo("Asia/Shanghai")
 VALID_ROLES: frozenset[str] = frozenset({"admin", "editor"})
+VALID_USERNAME_RE = re.compile(r"^[a-z0-9@._+-]{1,128}$")
 SESSION_COOKIE_NAME = "cs_session"
 SESSION_COOKIE_PATH = "/studio"
 CSRF_HEADER_NAME = "x-content-studio-csrf"
@@ -122,14 +124,23 @@ class StudioUserStore:
             pass
         return {"users": []}
 
+    def _normalize_username(self, username: str) -> str:
+        uname = (username or "").strip().lower()
+        if not uname:
+            raise ValueError("Username cannot be empty")
+        if not VALID_USERNAME_RE.fullmatch(uname):
+            raise ValueError("Username must contain only letters, digits, or @ . _ + - (max 128 chars)")
+        return uname
+
     def _to_user(self, rec: dict[str, Any]) -> StudioUser:
         role = str(rec.get("role") or "editor").strip().lower()
         if role not in VALID_ROLES:
             role = "editor"
         allowed = tuple(str(x).strip().lower() for x in (rec.get("allowed_tenants") or []) if str(x).strip())
+        uname = str(rec["username"]).strip().lower()
         return StudioUser(
-            username=str(rec["username"]).strip(),
-            display_name=str(rec.get("display_name") or rec["username"]).strip(),
+            username=uname,
+            display_name=str(rec.get("display_name") or uname).strip(),
             role=role,
             allowed_tenants=allowed,
             enabled=bool(rec.get("enabled", True)),
@@ -173,9 +184,7 @@ class StudioUserStore:
         allowed_tenants: list[str] | None = None,
         enabled: bool = True,
     ) -> StudioUser:
-        uname = username.strip()
-        if not uname:
-            raise ValueError("Username cannot be empty")
+        uname = self._normalize_username(username)
         role_norm = role.strip().lower()
         if role_norm not in VALID_ROLES:
             raise ValueError(f"Invalid role {role!r}; expected one of {sorted(VALID_ROLES)}")
@@ -183,12 +192,13 @@ class StudioUserStore:
         data = self._load_raw()
         users: list[dict[str, Any]] = [u for u in (data.get("users") or []) if isinstance(u, dict)]
         existing_idx = next(
-            (i for i, u in enumerate(users) if str(u.get("username") or "").strip().lower() == uname.lower()),
+            (i for i, u in enumerate(users) if str(u.get("username") or "").strip().lower() == uname),
             None,
         )
         now = now_cst_iso()
         if existing_idx is not None:
             rec = dict(users[existing_idx])
+            rec["username"] = uname
             if password is not None:
                 rec["password_hash"] = hash_password(password)
             rec["role"] = role_norm
@@ -241,6 +251,19 @@ class StudioUserStore:
         if found:
             _write_json_600(self.path, {"users": users})
         return found
+
+    def delete_user(self, username: str) -> bool:
+        """Permanently remove a user record from content_studio_users.json."""
+        norm = (username or "").strip().lower()
+        if not norm:
+            return False
+        data = self._load_raw()
+        users = [u for u in (data.get("users") or []) if isinstance(u, dict)]
+        remaining = [u for u in users if str(u.get("username") or "").strip().lower() != norm]
+        if len(remaining) == len(users):
+            return False
+        _write_json_600(self.path, {"users": remaining})
+        return True
 
 
 class StudioSessionManager:

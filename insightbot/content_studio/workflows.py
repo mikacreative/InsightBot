@@ -21,7 +21,7 @@ from .kb_loader import build_workflow_kb_context
 from .linters import LintReport, get_linter
 from .tenants import TenantConfig
 
-WorkflowName = Literal["angle", "draft", "qc", "interview"]
+WorkflowName = Literal["angle", "draft", "qc", "interview", "refine"]
 LLMCaller = Callable[..., tuple[str, dict[str, Any]]]
 
 
@@ -38,6 +38,8 @@ class WorkflowResult:
     kb_warning: str = ""
     loaded_kb_files: list[str] = field(default_factory=list)
     kb_est_tokens: int = 0
+    angles: list[dict[str, Any]] = field(default_factory=list)
+    revised_draft: str = ""
     meta: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -54,6 +56,8 @@ class WorkflowResult:
             "kb_warning": self.kb_warning,
             "loaded_kb_files": list(self.loaded_kb_files),
             "kb_est_tokens": self.kb_est_tokens,
+            "angles": list(self.angles),
+            "revised_draft": self.revised_draft,
         }
 
 
@@ -196,6 +200,89 @@ def _detect_llm_qc_verdict(markdown: str) -> Literal["RED", "YELLOW", "GREEN"]:
     return "YELLOW"
 
 
+_ANGLE_HEADING_RE = re.compile(
+    r"(?m)^(?:#{2,4}\s*|\*\*\s*)(?:切口|方案)\s*(\d+)\s*[：:.\-—]\s*(.+?)(?:\s*\*\*)?\s*$"
+)
+_ANGLE_STOP_RE = re.compile(r"(?m)^#{1,3}\s*(?:\d+[\.\、]\s*)?(?:历史撞题|防撞题|撞题核查)")
+
+
+def _parse_angles(markdown: str, valid_columns: tuple[str, ...] | list[str] = ()) -> list[dict[str, Any]]:
+    """Deterministically parse individual angles from /angle Markdown output."""
+    text = (markdown or "").strip()
+    if not text:
+        return []
+    matches = list(_ANGLE_HEADING_RE.finditer(text))
+    if not matches:
+        return []
+
+    cols = [str(c).strip() for c in valid_columns if str(c).strip()]
+    parsed: list[dict[str, Any]] = []
+    for idx, m in enumerate(matches):
+        start = m.start()
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
+        block = text[start:end]
+        stop_m = _ANGLE_STOP_RE.search(block)
+        if stop_m:
+            block = block[: stop_m.start()]
+        block = block.strip()
+        title = re.sub(r"^\*\*|\*\*$", "", m.group(2).strip()).strip()
+        chosen_col = ""
+        col_line_m = re.search(r"(?:所属栏目|推荐栏目|栏目)\s*[：:]\s*([^\n]+)", block)
+        if col_line_m:
+            line_val = col_line_m.group(1)
+            for c in cols:
+                if c in line_val:
+                    chosen_col = c
+                    break
+        if not chosen_col:
+            for c in cols:
+                if c in block:
+                    chosen_col = c
+                    break
+        parsed.append(
+            {
+                "index": int(m.group(1)),
+                "title": title,
+                "column": chosen_col,
+                "body": block,
+            }
+        )
+    return parsed
+
+
+_REVISED_HEADING_RE = re.compile(
+    r"(?m)^(?:#{1,4}\s*(?:\d+[\.\、]\s*)?|\*\*\s*)(?:一键)?合规修订版[^\n]*$"
+)
+_QC_FOOTER_RE = re.compile(r"(?m)^>\s*内部\s*QC\s*结论")
+
+
+def _extract_revised_draft(markdown: str) -> str:
+    """Extract clean revised copy under the '一键合规修订版' section from /qc output."""
+    text = (markdown or "").strip()
+    if not text:
+        return ""
+    m = _REVISED_HEADING_RE.search(text)
+    if not m:
+        return ""
+    rest = text[m.end() :].lstrip("\r\n")
+    cut_positions: list[int] = []
+    next_heading = re.search(r"(?m)^#{1,2}\s+", rest)
+    if next_heading:
+        cut_positions.append(next_heading.start())
+    footer_m = _QC_FOOTER_RE.search(rest)
+    if footer_m:
+        cut_positions.append(footer_m.start())
+    if cut_positions:
+        rest = rest[: min(cut_positions)]
+
+    cleaned = rest.strip()
+    cleaned = re.sub(r"^---+\s*$", "", cleaned, flags=re.M).strip()
+    fence_m = re.match(r"^```(?:markdown|md|text)?\s*\n(.*?)\n```\s*$", cleaned, flags=re.S | re.I)
+    if fence_m:
+        cleaned = fence_m.group(1).strip()
+    return cleaned
+
+
 class WorkflowEngine:
     """Orchestrates the 4 structured editorial workflows with deterministic linter enforcement."""
 
@@ -228,14 +315,15 @@ class WorkflowEngine:
 
 ### 必选输出结构（Markdown）
 1. **核心硬料提炼**：1–2 句提炼底层事实或反常识机制，并标注出处（素材未给出的数字严禁编造，标 `[待核]`）。
-2. **3 个小红书切口方案**（按推荐度 1→3 排序），每个方案必须包含：
+2. **1–4 个有本质差异的小红书切口方案**（按推荐度排序：**按素材厚度给出 1–4 个有本质差异的切口，薄料给 1–2 个扎实切口，厚料最多 4 个，绝不为凑数注水**）。每个切口**必须**严格使用如下标题格式以便系统拆分单选：
+   `### 切口 1：<简明切口名称>`（后续依次 `### 切口 2：...`），并在其下包含：
    - **所属栏目**：严格 5 选 1（`{' | '.join(tenant.columns)}`）
    - **3 个备选标题**：每条严格 **≤20 汉字**
    - **35–55 岁高净值真实心理卡点**：1–2 句（禁大众中产焦虑腔）
    - **「去永明化检验」通过理由**：明确写出 `Claim + Hard Proof`
-   - **6 页内容推进骨架**：P1 破题主句 + P2–P5 每页 1 句信息推进逻辑 + P6 收口留问（纯文字信息流，严禁写视觉构想、配色或版式建议）
+   - **6 页内容推进骨架**：P1 破题主句 + P2–P5 每页 1 句信息推进逻辑 + P6 收口留问（若信息量适合 4–8 页可自然收口；纯文字信息流，严禁写视觉构想、配色或版式建议）
    - **合规与口径红线提示**：1–2 条该切口必守底线（如分红非保证 / 不含内地 / 不推产品 / 严禁点名同业）
-3. **历史撞题核查**：对照知识库中的《历史已发小红书笔记摘要》，列出最相近的 0–2 篇历史已发帖标题与日期，并说明本次切口如何形成差异化。"""
+3. **历史撞题核查**：使用 `## 历史撞题核查` 标题，对照知识库中的《历史已发小红书笔记摘要》，列出最相近的 0–2 篇历史已发帖标题与日期，并说明本次切口如何形成差异化。"""
 
         md, meta = self._llm(
             system_prompt,
@@ -249,6 +337,7 @@ class WorkflowEngine:
             source_text=source_text,
             verified_kb_text=kb["verified_facts_text"],
         )
+        parsed_angles = _parse_angles(md, tenant.columns)
         return WorkflowResult(
             workflow="angle",
             markdown=md,
@@ -259,6 +348,7 @@ class WorkflowEngine:
             kb_warning=kb["warning"],
             loaded_kb_files=kb["loaded_files"],
             kb_est_tokens=kb["est_tokens"],
+            angles=parsed_angles,
             meta=meta,
         )
 
@@ -289,7 +379,7 @@ class WorkflowEngine:
 - 指定栏目：`{chosen_col}`
 - 载体形态：`{chosen_type}`
 - 支柱偏好：{pillar or '按内容自动对齐'}
-- 目标页数：{page_count} 页（纯文字上屏结构）
+- 节奏原则：默认按 {page_count} 页纯文字推进组织（若内容适合 4–8 页，按信息密度自然收口，绝不把一句话拆两页凑数）
 
 ### 输入切口 / Brief
 ```text
@@ -357,6 +447,115 @@ class WorkflowEngine:
 
         return WorkflowResult(
             workflow="draft",
+            markdown=final_md,
+            lint=final_lint,
+            final_verdict=final_lint.verdict,
+            model=str(meta.get("model") or tenant.default_model),
+            elapsed_s=round(time.monotonic() - started, 2),
+            rewrite_attempted=rewrite_attempted,
+            initial_lint_verdict=initial_lint.verdict,
+            kb_warning=kb["warning"],
+            loaded_kb_files=kb["loaded_files"],
+            kb_est_tokens=kb["est_tokens"],
+            meta=meta,
+        )
+
+    def run_refine_draft(
+        self,
+        tenant: TenantConfig,
+        *,
+        current_draft: str,
+        instruction: str,
+        column: str = "",
+        content_type: str = "刊物图文",
+        source_context: str = "",
+    ) -> WorkflowResult:
+        """Surgical single-pass draft refinement with pure-copy rules and RED auto-rewrite."""
+        if not current_draft or not current_draft.strip():
+            raise ValueError("current_draft 不能为空")
+        if not instruction or not instruction.strip():
+            raise ValueError("instruction 不能为空")
+        started = time.monotonic()
+        chosen_col = column.strip() or (tenant.columns[0] if tenant.columns else "")
+        chosen_type = content_type.strip() or "刊物图文"
+
+        kb = build_workflow_kb_context(tenant, "draft", column=chosen_col)
+        system_prompt = _build_shared_system_prompt(tenant, kb["context_text"])
+        ctx_block = (
+            f"\n### 原始事实参考材料（用于保持事实一致，严禁编造新数字）\n```text\n{source_context.strip()}\n```\n"
+            if source_context.strip()
+            else ""
+        )
+
+        user_prompt = f"""请对下方成稿执行**局部精准微调**，只改编辑指定的地方，完整保留其余已经写好的结构、口径脚注与「清透的百年内行」语感。
+
+### 本次微调参数
+- 所属栏目：`{chosen_col}`
+- 体裁：`{chosen_type}`
+- 编辑微调指令：`{instruction.strip()}`
+{ctx_block}
+### 当前稿件
+```markdown
+{current_draft.strip()}
+```
+
+### 硬性约束
+- 严格执行纯文字聚焦原则（严禁输出任何配色色号、版式风格、字体或 Logo 摆放建议）。
+- 严禁点名提及同业竞品；严禁删掉必要的合规脚注（如分红非保证、不含中国内地口径、香港永明金融有限公司评级主体等）；未核实数字一律标 `[待核]`。
+- 请直接输出微调后的完整纯文字成稿，不要解释修改过程。"""
+
+        md, meta = self._llm(
+            system_prompt,
+            user_prompt,
+            model=tenant.default_model,
+            max_output_tokens=6144,
+        )
+
+        linter = get_linter(tenant.linter_name)
+        lint_source = "\n".join(x for x in (source_context, current_draft) if x)
+        initial_lint = linter(
+            md,
+            source_text=lint_source,
+            verified_kb_text=kb["verified_facts_text"],
+        )
+
+        rewrite_attempted = False
+        final_md = md
+        final_lint = initial_lint
+
+        if initial_lint.verdict == "RED":
+            rewrite_attempted = True
+            red_items = "\n".join(
+                f"- [{f.rule_id}] 命中 `{f.matched}`：{f.message} → 改法：{f.fix_hint}"
+                for f in initial_lint.findings
+                if f.severity == "RED"
+            )
+            rewrite_prompt = f"""你刚才微调后的稿件触发了以下 **确定性合规 RED 阻断项**，请做最小改动合规重写，彻底消除所有 RED 问题并保留本次微调效果与纯文字结构（不要添加任何视觉/配色建议）：
+
+### 必须修复的 RED 阻断项
+{red_items}
+
+### 当前稿件
+{md}
+
+请直接输出修正后的完整成稿。"""
+            rewritten_md, meta2 = self._llm(
+                system_prompt,
+                rewrite_prompt,
+                model=tenant.default_model,
+                max_output_tokens=6144,
+            )
+            if rewritten_md.strip():
+                final_md = rewritten_md.strip()
+                meta = {**meta, "rewrite_elapsed_s": meta2.get("elapsed_s")}
+                final_lint = linter(
+                    final_md,
+                    source_text=lint_source,
+                    verified_kb_text=kb["verified_facts_text"],
+                )
+
+        return WorkflowResult(
+            workflow="refine",
             markdown=final_md,
             lint=final_lint,
             final_verdict=final_lint.verdict,
@@ -441,7 +640,7 @@ class WorkflowEngine:
    - 改稿回归检查（尤其在 `改稿复核` 关口，检查修订是否误删主语、限定词 `逾/近/约`、出处或免责声明）
 5. **逐条问题定位表**：`| 严重度 | 规则/维度 | 原文问题句 | 风险说明 | 可直接替换改法 |`
 6. **事实与 `[待核]` 清单**：逐一核对文中所有数字、年份、评级与调研分母，未在知识库命中者标 `[待核]`。
-7. **一键合规修订版**：当存在 RED 或 YELLOW 时，给出最小改动干净成稿。
+7. **一键合规修订版**：当存在 RED 或 YELLOW 时，**必须使用 `## 一键合规修订版` 作为独立小节标题**，在其下输出可直接复制送审的最小改动干净成稿（不含修改说明）。
 8. **固定尾注**（必须原样保留在末尾）：
    `> 内部 QC 结论，正式品牌、合规与权利审批由相应负责人确认。`"""
 
@@ -470,6 +669,7 @@ class WorkflowEngine:
         else:
             final_verdict = "GREEN"
 
+        revised_draft = _extract_revised_draft(md)
         return WorkflowResult(
             workflow="qc",
             markdown=md,
@@ -480,6 +680,7 @@ class WorkflowEngine:
             kb_warning=kb["warning"],
             loaded_kb_files=kb["loaded_files"],
             kb_est_tokens=kb["est_tokens"],
+            revised_draft=revised_draft,
             meta=meta,
         )
 

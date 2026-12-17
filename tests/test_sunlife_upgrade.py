@@ -16,6 +16,7 @@ from insightbot.adaptive_brief import (
     cli,
     connectors,
     connectors_ext,
+    deep_sources,
     delivery,
     mcp_client,
     models,
@@ -1151,3 +1152,233 @@ def test_archive_eligibility_backfill_renderer_strategy_only_and_cli_studio_url(
     saved_ev = (Path(run_res["local_dir"]) / "evidence.html").read_text(encoding="utf-8")
     assert "去永明内容工作台直接开工 →" in saved_email
     assert "去永明内容工作台直接开工 →" in saved_ev
+
+
+# ---------------- 9. Plan A Upgrade 4: Deep Sources Library & On-Demand Transcript Mining ----------------
+
+
+def test_rebuild_deep_sources_books_podcasts_cache_hit_and_zero_raw_leak(tmp_path: Path):
+    pdir = tmp_path / "projects" / "sunlife"
+    cache_dir = tmp_path / "podcast_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    models.save_profile(pdir, _sunlife_profile())
+    (pdir / "book_cards.yaml").write_text((PRESETS_DIR / "book_cards.yaml").read_text(encoding="utf-8"), encoding="utf-8")
+
+    # Seed 1 cached podcast transcript (>30k chars to exercise Map-Reduce)
+    raw_marker = "VERBATIM_SECRET_TRANSCRIPT_BODY_LINE"
+    ep_payload = {
+        "eid": "ep_deep_001",
+        "podcast_name": "知行小酒馆",
+        "title": "EP188 40岁家庭如何搭建抗周期财富底座",
+        "url": "https://www.xiaoyuzhoufm.com/episode/ep_deep_001",
+        "published_at": "2026-12-16",
+        "duration_seconds": 4200,
+        "backend": "dashscope_paraformer_v2",
+        "transcript_text": (f"[01:20] 说话人0: {raw_marker}\n" * 900),
+    }
+    ep_path = cache_dir / "ep_deep_001.json"
+    ep_path.write_text(json.dumps(ep_payload, ensure_ascii=False), encoding="utf-8")
+    os.chmod(ep_path, 0o600)
+
+    llm_calls: list[str] = []
+
+    def _fake_llm(prompt, schema, *, schema_name="", **kwargs):
+        llm_calls.append(schema_name)
+        if schema_name == "deep_source_podcast_slices_map":
+            return {
+                "candidate_topics": [
+                    {
+                        "topic_title": "40岁家庭现金流缓冲带",
+                        "pillar": "财富",
+                        "core_insight": "高净值家庭先留足3年流动性，再做长期复利配置。",
+                        "quotes": ["[12:10] 先保证不被迫在低点卖资产，复利才成立。"],
+                        "data_points": ["预留36个月家庭刚性开支作为安全垫"],
+                    }
+                ]
+            }, {}
+        return {
+            "summary": "深度拆解35-55岁家庭如何在周期波动中平衡流动性和长期传承。",
+            "slices": [
+                {
+                    "topic_title": "40岁家庭现金流缓冲带",
+                    "pillar": "财富",
+                    "xhs_column": "家业有明方",
+                    "core_insight": "高净值家庭先留足3年流动性，再谈长期复利配置。",
+                    "quotes": ["[12:10] 先保证不被迫在低点卖资产，复利才成立。"],
+                    "data_points": ["36个月家庭刚性开支安全垫"],
+                    "xhs_angle_hint": "为什么越富裕的家庭越重视『不被迫卖资产』的底气？",
+                    "compliance_watchout": "仅作家庭配置理念讨论，不承诺保证收益。",
+                },
+                {
+                    "topic_title": "跨代传承前先做家庭财务透明沟通",
+                    "pillar": "传承",
+                    "xhs_column": "时间有明迹",
+                    "core_insight": "提前让配偶和子女理解家庭资产结构，比事后分配更能减少摩擦。",
+                    "quotes": ["[34:05] 很多传承纠纷不是钱不够，而是没人提前说过规则。"],
+                    "data_points": [],
+                    "xhs_angle_hint": "什么时候该和下一代开第一次家庭财务会议？",
+                    "compliance_watchout": "涉及具体法律与税务安排需咨询持牌专业人士。",
+                },
+                {
+                    "topic_title": "中年父母的长寿健康预算重算",
+                    "pillar": "健康",
+                    "xhs_column": "思考有明见",
+                    "core_insight": "照护高龄父母的真实账单，正在倒逼40岁人群提前规划长期护理。",
+                    "quotes": ["[51:20] 医疗技术拉长的是寿命，但体面靠的是提前十年的储备。"],
+                    "data_points": ["一线城市高龄照护年支出压力上升"],
+                    "xhs_angle_hint": "给父母算完这笔照护账，40岁才懂长寿规划的意义",
+                    "compliance_watchout": "不作医疗诊断或理赔承诺。",
+                },
+                {
+                    "topic_title": "友邦与保诚渠道打法对比八卦",
+                    "pillar": "财富",
+                    "xhs_column": "新事有明讯",
+                    "core_insight": "竞品对比内容应被确定性过滤掉。",
+                    "quotes": [],
+                    "data_points": [],
+                    "xhs_angle_hint": "友邦为什么比保诚强？",
+                    "compliance_watchout": "不可外发",
+                },
+            ],
+        }, {}
+
+    # Run 1: extracts slices via LLM + writes chmod 600 .slices.json
+    out_path = deep_sources.rebuild_deep_sources(pdir, cache_dir=cache_dir, allow_llm=True, llm_caller=_fake_llm)
+    assert out_path == pdir / "exports" / "deep_sources.json"
+    assert "deep_source_podcast_slices_map" in llm_calls
+    assert "deep_source_podcast_slices" in llm_calls
+
+    slices_cache = cache_dir / "ep_deep_001.slices.json"
+    assert slices_cache.is_file()
+    assert (os.stat(slices_cache).st_mode & 0o777) == 0o600
+
+    raw_exported = out_path.read_text(encoding="utf-8")
+    assert raw_marker not in raw_exported  # Zero raw verbatim transcript leakage!
+    assert "友邦与保诚" not in raw_exported  # Competitor slice deterministically stripped!
+
+    data = json.loads(raw_exported)
+    assert data["schema_version"] == "1.0"
+    assert data["project_id"] == "sunlife"
+    assert data["counts"]["books"] == 10
+    assert data["counts"]["podcasts"] == 1
+    assert data["counts"]["total_slices"] >= 30
+
+    books = [s for s in data["sources"] if s["kind"] == "book"]
+    assert len(books) == 10
+    for b in books:
+        assert b["source_id"].startswith("book:")
+        assert 2 <= len(b["slices"]) <= 4
+        assert b["has_full_transcript"] is False
+
+    podcasts = [s for s in data["sources"] if s["kind"] == "podcast"]
+    assert len(podcasts) == 1
+    pod = podcasts[0]
+    assert pod["source_id"] == "podcast:ep_deep_001"
+    assert pod["episode_id"] == "ep_deep_001"
+    assert pod["has_full_transcript"] is True
+    assert len(pod["slices"]) == 3
+    assert "transcript_text" not in pod
+
+    # Run 2: .slices.json cache hit -> 0 LLM calls!
+    def _must_not_call(*args, **kwargs):
+        raise AssertionError("Should hit .slices.json cache with 0 LLM calls")
+
+    out_path2 = deep_sources.rebuild_deep_sources(pdir, cache_dir=cache_dir, allow_llm=True, llm_caller=_must_not_call)
+    assert json.loads(out_path2.read_text(encoding="utf-8"))["counts"]["podcasts"] == 1
+
+    # Run 3: allow_llm=False on a new uncached episode falls back gracefully & does not write .slices.json
+    ep2_path = cache_dir / "ep_deep_002.json"
+    ep2_path.write_text(
+        json.dumps(
+            {
+                "eid": "ep_deep_002",
+                "podcast_name": "不太保险",
+                "title": "EP201 退休现金流三阶段",
+                "published_at": "2026-12-17",
+                "transcript_text": "RAW_BODY_2",
+                "digest": {
+                    "pillar_fit": "健康",
+                    "core_theses": ["退休现金流需要拆成三个阶段管理"],
+                    "counterintuitive_quotes": [{"timestamp": "08:15", "quote": "越早拆分阶段越不焦虑"}],
+                    "verifiable_data_points": [],
+                },
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    arch_res = archive.rebuild_archive_and_exports(pdir, publish_web=False, podcast_cache_dir=cache_dir)
+    assert Path(arch_res["deep_sources_json"]).is_file()
+    assert not (cache_dir / "ep_deep_002.slices.json").exists()
+    ds_after_arch = json.loads(Path(arch_res["deep_sources_json"]).read_text(encoding="utf-8"))
+    assert ds_after_arch["counts"]["podcasts"] == 2
+    assert "RAW_BODY_2" not in Path(arch_res["deep_sources_json"]).read_text(encoding="utf-8")
+
+
+def test_mine_cached_transcript_chunking_and_path_traversal_rejection(tmp_path: Path):
+    import pytest
+
+    cache_dir = tmp_path / "podcast_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    # Path traversal attempts must be strictly rejected
+    for bad_id in ("../etc/passwd", "foo/bar", "a\\b", "..", "", "ep..evil"):
+        with pytest.raises(ValueError):
+            deep_sources.mine_cached_transcript(bad_id, "养老规划", cache_dir=cache_dir)
+
+    # Missing episode returns clean ok=False
+    missing = deep_sources.mine_cached_transcript("ep_not_found", "养老规划", cache_dir=cache_dir)
+    assert missing["ok"] is False
+
+    # Valid cached episode (>30k chars -> chunked Map-Reduce)
+    raw_marker = "NEVER_LEAK_THIS_RAW_LINE"
+    (cache_dir / "ep_mine_01.json").write_text(
+        json.dumps(
+            {
+                "eid": "ep_mine_01",
+                "podcast_name": "纵横四海",
+                "title": "EP88 长寿医学与健康寿命",
+                "transcript_text": (f"[02:00] {raw_marker} 讨论中年体检与心血管预防。\n" * 1000),
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    schemas_seen: list[str] = []
+
+    def _fake_mine_llm(prompt, schema, *, schema_name="", **kwargs):
+        schemas_seen.append(schema_name)
+        if schema_name == "deep_source_mine_chunk":
+            return {
+                "relevant": True,
+                "points": ["45岁后心血管与代谢早筛性价比最高"],
+                "quotes": ["[14:20] 健康寿命决定退休后的生活质量"],
+                "data_points": ["建议40岁后每年跟踪关键代谢指标"],
+            }, {}
+        return {
+            "found_relevant": True,
+            "summary": "节目强调45岁是拉齐健康寿命与生理寿命的关键窗口期。",
+            "key_points": ["提前关注心血管与代谢指标", "把健康支出纳入家庭长期预算"],
+            "quotes": ["[14:20] 健康寿命决定退休后的生活质量", "[42:10] 晚年体面靠的是中年提前十年建立的缓冲"],
+            "data_points": ["40岁起建立年度核心指标基线"],
+            "xhs_angle_ideas": ["45岁后的家庭健康账单：为什么预防比事后补救更省心？"],
+            "compliance_watchout": "仅作健康管理理念科普，不作医疗诊断建议。",
+        }, {}
+
+    res = deep_sources.mine_cached_transcript(
+        "ep_mine_01",
+        "45岁健康寿命与家庭预算",
+        cache_dir=cache_dir,
+        llm_caller=_fake_mine_llm,
+    )
+    assert res["ok"] is True
+    assert res["episode_id"] == "ep_mine_01"
+    assert res["show_name"] == "纵横四海"
+    assert res["title"] == "EP88 长寿医学与健康寿命"
+    assert res["quotes_count"] == 2
+    assert "deep_source_mine_chunk" in schemas_seen
+    assert "deep_source_mine_final" in schemas_seen
+    assert "45岁是拉齐健康寿命与生理寿命的关键窗口期" in res["extracted_markdown"]
+    assert raw_marker not in res["extracted_markdown"]
+    assert "transcript_text" not in res

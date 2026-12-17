@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException, Request, Response, status
@@ -33,7 +33,14 @@ from .auth import (
     StudioUserStore,
     can_access_tenant,
 )
-from .kb_loader import build_external_brief_zip, claim_seed, get_kb_status, load_seeds
+from .kb_loader import (
+    build_external_brief_zip,
+    claim_seed,
+    find_deep_source,
+    get_kb_status,
+    load_deep_sources,
+    load_seeds,
+)
 from .linters import get_linter
 from .tenants import TenantConfig, TenantRegistry
 from .workflows import LLMCaller, WorkflowEngine
@@ -46,7 +53,7 @@ ALLOWED_STATIC_FILES: dict[str, str] = {
 
 
 class LoginRequest(BaseModel):
-    username: str = Field(min_length=1, max_length=64)
+    username: str = Field(min_length=1, max_length=128)
     password: str = Field(min_length=1, max_length=256)
 
 
@@ -58,6 +65,18 @@ class ClaimRequest(BaseModel):
 class LintRequest(BaseModel):
     text: str = Field(min_length=1, max_length=50000)
     source_text: str = Field(default="", max_length=50000)
+
+
+class RefineRequest(BaseModel):
+    current_draft: str = Field(min_length=1, max_length=50000)
+    instruction: str = Field(min_length=1, max_length=2000)
+    column: str = Field(default="", max_length=64)
+    content_type: str = Field(default="刊物图文", max_length=64)
+    source_context: str = Field(default="", max_length=50000)
+
+
+class DeepSourceMineRequest(BaseModel):
+    query: str = Field(min_length=1, max_length=1000)
 
 
 class WorkflowRunRequest(BaseModel):
@@ -110,6 +129,7 @@ def create_app(
     audit: StudioAuditLogger | None = None,
     rate_limiter: LoginRateLimiter | None = None,
     llm_caller: LLMCaller | None = None,
+    transcript_miner: Callable[..., dict[str, Any]] | None = None,
 ) -> FastAPI:
     tenants = registry or TenantRegistry()
     users = user_store or StudioUserStore()
@@ -407,6 +427,135 @@ def create_app(
         facts_text = facts_path.read_text(encoding="utf-8", errors="replace") if facts_path.is_file() else ""
         report = linter(body.text, source_text=body.source_text, verified_kb_text=facts_text)
         return {"ok": True, "lint": report.to_dict()}
+
+    @app.get("/studio/{tenant_id}/api/deep-sources")
+    def list_deep_sources(
+        tenant_id: str,
+        request: Request,
+        kind: str = "",
+        q: str = "",
+    ) -> dict[str, Any]:
+        _, tenant = _require_tenant_access(request, tenant_id)
+        return load_deep_sources(tenant, kind=kind, q=q)
+
+    @app.post("/studio/{tenant_id}/api/deep-sources/{source_id}/mine")
+    def mine_deep_source(
+        tenant_id: str,
+        source_id: str,
+        body: DeepSourceMineRequest,
+        request: Request,
+    ) -> dict[str, Any]:
+        _require_csrf(request)
+        user, tenant = _require_tenant_access(request, tenant_id)
+        src = find_deep_source(tenant, source_id)
+        if src is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="未找到该深水素材")
+        episode_id = str(src.get("episode_id") or "").strip()
+        if not src.get("has_full_transcript") or not episode_id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="该素材暂无可深挖的播客全文缓存，请直接使用已拆解的切片。",
+            )
+
+        miner = transcript_miner
+        if miner is None:
+            try:
+                from insightbot.adaptive_brief.deep_sources import mine_cached_transcript as _default_miner
+
+                miner = _default_miner
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="播客全文深挖服务暂未就绪",
+                ) from exc
+
+        # Prefer sibling cache dir under the same state root if present, else let upstream default resolve
+        candidate_cache = tenant.project_state_dir.parent.parent / "cache" / "podcast_transcripts"
+        kwargs: dict[str, Any] = {}
+        if candidate_cache.is_dir():
+            kwargs["cache_dir"] = candidate_cache
+        try:
+            mined = miner(episode_id, body.query.strip(), **kwargs)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="未找到对应的播客全文缓存") from exc
+        except LLMError as exc:
+            aud.record(
+                actor=user.username,
+                role=user.role,
+                tenant_id=tenant.tenant_id,
+                action="deep_source_mine",
+                target=source_id,
+                ok=False,
+                ip=_client_ip(request),
+                note=str(exc)[:180],
+            )
+            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=f"全文深挖模型调用失败：{exc}") from exc
+
+        aud.record(
+            actor=user.username,
+            role=user.role,
+            tenant_id=tenant.tenant_id,
+            action="deep_source_mine",
+            target=source_id,
+            ok=True,
+            ip=_client_ip(request),
+            note=body.query.strip()[:120],
+        )
+        return {
+            "ok": True,
+            "source_id": source_id,
+            "episode_id": episode_id,
+            "title": str(mined.get("title") or src.get("title") or ""),
+            "show_name": str(mined.get("show_name") or src.get("show_name") or ""),
+            "query": body.query.strip(),
+            "extracted_markdown": str(mined.get("extracted_markdown") or ""),
+            "quotes_count": int(mined.get("quotes_count") or 0),
+        }
+
+    @app.post("/studio/{tenant_id}/api/run/refine")
+    def run_refine(
+        tenant_id: str,
+        body: RefineRequest,
+        request: Request,
+    ) -> dict[str, Any]:
+        _require_csrf(request)
+        user, tenant = _require_tenant_access(request, tenant_id)
+        try:
+            res = engine.run_refine_draft(
+                tenant,
+                current_draft=body.current_draft,
+                instruction=body.instruction,
+                column=body.column,
+                content_type=body.content_type,
+                source_context=body.source_context,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+        except LLMError as exc:
+            aud.record(
+                actor=user.username,
+                role=user.role,
+                tenant_id=tenant.tenant_id,
+                action="workflow_refine",
+                ok=False,
+                ip=_client_ip(request),
+                note=str(exc)[:180],
+            )
+            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=f"模型调用失败：{exc}") from exc
+
+        aud.record(
+            actor=user.username,
+            role=user.role,
+            tenant_id=tenant.tenant_id,
+            action="workflow_refine",
+            target=res.final_verdict,
+            ok=True,
+            ip=_client_ip(request),
+            note=f"elapsed={res.elapsed_s}s rewrite={res.rewrite_attempted}",
+        )
+        return res.to_dict()
 
     @app.post("/studio/{tenant_id}/api/run/{workflow}")
     def run_workflow(

@@ -29,11 +29,12 @@ from insightbot.content_studio.kb_loader import (
     claim_seed,
     extract_column_demos,
     get_kb_status,
+    load_deep_sources,
     load_seeds,
 )
 from insightbot.content_studio.linters import get_linter, lint_sunlife
 from insightbot.content_studio.tenants import TenantConfig, TenantRegistry
-from insightbot.content_studio.workflows import WorkflowEngine
+from insightbot.content_studio.workflows import WorkflowEngine, _extract_revised_draft, _parse_angles
 
 
 # =====================================================================
@@ -888,6 +889,255 @@ def test_login_rate_limiting_and_cli_commands(studio_env: dict[str, Any], tmp_pa
     assert out_lint["verdict"] == "RED"
 
 
+def test_email_username_auth_delete_user_and_mine_matching(studio_env: dict[str, Any]) -> None:
+    users: StudioUserStore = studio_env["users"]
+    sunlife: TenantConfig = studio_env["sunlife"]
+
+    # Corporate email addresses normalize cleanly to lowercase and authenticate case-insensitively
+    created = users.upsert_user(
+        "  Annie.Shen@yggbi.com ",
+        password="strong-email-pass-99",
+        role="editor",
+        display_name="Annie Shen",
+        allowed_tenants=["sunlife"],
+    )
+    assert created.username == "annie.shen@yggbi.com"
+    authed = users.authenticate("ANNIE.SHEN@YGGBI.COM", "strong-email-pass-99")
+    assert authed is not None and authed.username == "annie.shen@yggbi.com"
+
+    # Plus/dash/underscore emails also accepted
+    plus_user = users.upsert_user("mika.wang+ops_1@yggbi.com", password="strong-email-pass-88", role="admin")
+    assert plus_user.username == "mika.wang+ops_1@yggbi.com"
+
+    # delete_user removes user permanently
+    assert users.delete_user("mika.wang+ops_1@yggbi.com") is True
+    assert users.get_user("mika.wang+ops_1@yggbi.com") is None
+    assert users.delete_user("nonexistent@yggbi.com") is False
+
+    # claim_status="mine" matches full email, email local-part, and display_name
+    claim_seed(sunlife, "20261217-r15#1", action="claim", actor="annie.shen@yggbi.com", display_name="annie.shen")
+    by_full = load_seeds(sunlife, claim_status="mine", claimed_by_user="annie.shen@yggbi.com", claimed_by_display="Annie Shen")
+    assert [s["seed_id"] for s in by_full["seeds"]] == ["20261217-r15#1"]
+    by_local = load_seeds(sunlife, claim_status="mine", claimed_by_user="annie.shen", claimed_by_display="")
+    assert [s["seed_id"] for s in by_local["seeds"]] == ["20261217-r15#1"]
+
+
+def test_parse_angles_extract_revised_draft_and_refine_workflow(studio_env: dict[str, Any]) -> None:
+    sunlife: TenantConfig = studio_env["sunlife"]
+    sample_angles_md = (
+        "### 核心硬料提炼\n长期分红披露更透明。\n\n"
+        "### 切口 1：先分清保证与非保证两张账\n"
+        "- **所属栏目**：家业有明方\n"
+        "- **3 个备选标题**：看分红先看这三行\n\n"
+        "### 切口 2：为什么 50 岁前就要谈家庭资产边界\n"
+        "- **所属栏目**：思考有明见\n"
+        "- **3 个备选标题**：谈传承最怕开口太晚\n\n"
+        "## 历史撞题核查\n- 2026-12-01 | 读懂香港保单分红实现率的底层逻辑"
+    )
+    angles = _parse_angles(sample_angles_md, sunlife.columns)
+    assert len(angles) == 2
+    assert angles[0]["index"] == 1
+    assert angles[0]["title"] == "先分清保证与非保证两张账"
+    assert angles[0]["column"] == "家业有明方"
+    assert "历史撞题核查" not in angles[1]["body"]
+    assert angles[1]["column"] == "思考有明见"
+    assert _parse_angles("普通文本没有标准切口标题", sunlife.columns) == []
+
+    sample_qc_md = (
+        "### 审稿关口：成品送审\n总评灯号：🟡 YELLOW\n\n"
+        "## 一键合规修订版\n"
+        "```markdown\n"
+        "标题：看懂家庭资产结构的三个起点\n正文：香港永明扎根香港逾 130 年，第一步先区分保证利益与非保证分红。\n"
+        "```\n\n"
+        "> 内部 QC 结论，正式品牌、合规与权利审批由相应负责人确认。"
+    )
+    revised = _extract_revised_draft(sample_qc_md)
+    assert revised.startswith("标题：看懂家庭资产结构的三个起点")
+    assert "内部 QC 结论" not in revised
+    assert "```" not in revised
+
+    # run_refine_draft triggers RED auto-rewrite when pass 1 hits a RED rule
+    refine_calls: list[str] = []
+
+    def refine_llm(instructions: str, prompt: str, **kwargs: Any):
+        refine_calls.append(prompt)
+        if len(refine_calls) == 1:
+            return ("标题：友邦比不上的稳赚方案\n正文：保证收益。", {"model": "mock", "elapsed_s": 0.1})
+        return (
+            "标题：读懂家庭长期规划的第一步\n正文：香港永明扎根香港逾 130 年，第一步先厘清保证利益与非保证分红边界。注：分红属非保证利益。",
+            {"model": "mock", "elapsed_s": 0.1},
+        )
+
+    engine = WorkflowEngine(llm_caller=refine_llm)
+    res = engine.run_refine_draft(
+        sunlife,
+        current_draft="标题：原稿\n正文：香港永明扎根香港逾 130 年。",
+        instruction="把标题改成更有悬念但克制的口语表达",
+        column="家业有明方",
+        content_type="刊物图文",
+    )
+    assert res.workflow == "refine"
+    assert len(refine_calls) == 2
+    assert res.rewrite_attempted is True
+    assert res.initial_lint_verdict == "RED"
+    assert res.final_verdict == "GREEN"
+
+
+def test_deep_sources_and_refine_api_endpoints(studio_env: dict[str, Any]) -> None:
+    sunlife: TenantConfig = studio_env["sunlife"]
+    deep_path = sunlife.project_state_dir / "exports" / "deep_sources.json"
+    deep_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "updated_at": "2026-12-17T16:30:00+08:00",
+                "project_id": "sunlife",
+                "counts": {"podcasts": 1, "books": 1, "total_slices": 3},
+                "sources": [
+                    {
+                        "source_id": "podcast:ep_001",
+                        "kind": "podcast",
+                        "episode_id": "ep_001",
+                        "has_full_transcript": True,
+                        "title": "长寿时代的家庭现金流重构",
+                        "show_name": "知行小酒馆",
+                        "xhs_column": "思考有明见",
+                        "summary": "讨论百岁人生下家庭资产如何跨越周期。",
+                        "slices": [
+                            {
+                                "slice_id": "s1",
+                                "topic_title": "为什么百岁人生不能只看收益率",
+                                "xhs_column": "思考有明见",
+                                "core_insight": "现金流确定性与医疗预留同样关键。",
+                                "quotes": ["长寿最大的财务风险不是花光钱，而是节奏错配。"],
+                                "data_points": [],
+                            },
+                            {
+                                "slice_id": "s2",
+                                "topic_title": "跨代沟通的三次关键节点",
+                                "xhs_column": "家业有明方",
+                                "core_insight": "在子女大学毕业前后启动家庭财商对话。",
+                                "quotes": [],
+                                "data_points": [],
+                            },
+                        ],
+                    },
+                    {
+                        "source_id": "book:outlive",
+                        "kind": "book",
+                        "has_full_transcript": False,
+                        "title": "超越百岁 Outlive",
+                        "author": "Peter Attia",
+                        "xhs_column": "保障有明解",
+                        "summary": "健康寿命与提前干预框架。",
+                        "slices": [
+                            {
+                                "slice_id": "b1",
+                                "topic_title": "健康寿命比寿命数字更重要",
+                                "xhs_column": "保障有明解",
+                                "core_insight": "40 岁后提前布局健康与保障底座。",
+                                "quotes": [],
+                                "data_points": [],
+                            }
+                        ],
+                    },
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    # Unit load_deep_sources filters cleanly
+    all_ds = load_deep_sources(sunlife)
+    assert all_ds["available"] is True
+    assert all_ds["counts"]["total_slices"] == 3
+    assert len(load_deep_sources(sunlife, kind="podcast")["sources"]) == 1
+    assert len(load_deep_sources(sunlife, q="百岁")["sources"]) == 2
+
+    def mock_llm(instructions: str, prompt: str, **kwargs: Any):
+        return (
+            "### 微调后稿件\n香港永明扎根香港逾 130 年，第一步先看清家庭现金流节奏。",
+            {"model": "mock-flash", "elapsed_s": 0.1},
+        )
+
+    def mock_miner(episode_id: str, query: str, **kwargs: Any):
+        return {
+            "ok": True,
+            "episode_id": episode_id,
+            "title": "长寿时代的家庭现金流重构",
+            "show_name": "知行小酒馆",
+            "query": query,
+            "extracted_markdown": f"### 定向提取：{query}\n- 核心观点：长寿时代需要长期稳健现金流安排。",
+            "quotes_count": 2,
+        }
+
+    app = create_app(
+        registry=studio_env["registry"],
+        user_store=studio_env["users"],
+        sessions=studio_env["sessions"],
+        audit=studio_env["audit"],
+        llm_caller=mock_llm,
+        transcript_miner=mock_miner,
+    )
+    client = TestClient(app)
+    csrf = {CSRF_HEADER_NAME: "1"}
+    assert (
+        client.post(
+            "/studio/sunlife/api/auth/login",
+            headers=csrf,
+            json={"username": "annie", "password": "editor-password-123"},
+        ).status_code
+        == 200
+    )
+
+    r_ds = client.get("/studio/sunlife/api/deep-sources?kind=podcast")
+    assert r_ds.status_code == 200
+    assert len(r_ds.json()["sources"]) == 1
+
+    r_mine = client.post(
+        "/studio/sunlife/api/deep-sources/podcast:ep_001/mine",
+        headers=csrf,
+        json={"query": "子女教育金与长寿现金流"},
+    )
+    assert r_mine.status_code == 200
+    assert r_mine.json()["ok"] is True
+    assert "定向提取：子女教育金与长寿现金流" in r_mine.json()["extracted_markdown"]
+
+    # Book without full transcript returns 400; unknown source returns 404
+    assert (
+        client.post(
+            "/studio/sunlife/api/deep-sources/book:outlive/mine",
+            headers=csrf,
+            json={"query": "健康"},
+        ).status_code
+        == 400
+    )
+    assert (
+        client.post(
+            "/studio/sunlife/api/deep-sources/podcast:missing/mine",
+            headers=csrf,
+            json={"query": "测试"},
+        ).status_code
+        == 404
+    )
+
+    # POST /api/run/refine endpoint
+    r_ref = client.post(
+        "/studio/sunlife/api/run/refine",
+        headers=csrf,
+        json={
+            "current_draft": "原初稿内容",
+            "instruction": "P3 更口语一点",
+            "column": "家业有明方",
+            "content_type": "刊物图文",
+        },
+    )
+    assert r_ref.status_code == 200
+    assert r_ref.json()["workflow"] == "refine"
+    assert r_ref.json()["final_verdict"] == "GREEN"
+
+
 def test_minimalist_ui_static_contract() -> None:
     app_js = (Path(__file__).resolve().parent.parent / "insightbot" / "content_studio" / "static" / "app.js").read_text(
         encoding="utf-8"
@@ -895,8 +1145,18 @@ def test_minimalist_ui_static_contract() -> None:
     # Removed tech jargon & redundant controls must stay absent
     for removed in ("即时红线预检", "原始 Markdown", "KB 已就绪", "filter-pillar", "f-draft-pages"):
         assert removed not in app_js, f"Removed UI control/jargon still present in app.js: {removed}"
-    # Core minimalist onboarding, 3-step pipeline, chaining & localStorage history must be present
+    # Core minimalist onboarding, 3-step pipeline, Plan A upgrades & localStorage history must be present
     for required in (
+        "公司邮箱",
+        "annie.shen@yggbi.com",
+        "深水素材库（播客/书单）",
+        "用这个切片找切口 →",
+        "按话题深挖这期全文",
+        "把挖出的料送入 ① 找切口 →",
+        "用这个切口写初稿 →",
+        "微调这版",
+        "只复制合规修订版",
+        "复制完整质检报告",
         "① 找小红书切口",
         "② 写 6 页初稿",
         "③ 送审前质检",
