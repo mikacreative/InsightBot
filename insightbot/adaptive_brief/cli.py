@@ -122,6 +122,8 @@ def run_issue(
         edition_focus=edition_focus,
     )
 
+    brief.studio_url = str(delivery_cfg.get("studio_url") or "").strip()
+
     publish_archive_enabled = bool(delivery_cfg.get("publish_archive", False))
     if publish_web and publish_archive_enabled:
         try:
@@ -208,6 +210,7 @@ def run_issue(
         "message_id": msg_id,
         "evidence_url": brief.evidence_url,
         "archive_url": brief.archive_url,
+        "studio_url": brief.studio_url,
         "local_dir": str(out_dir),
         "findings_count": len(brief.findings),
         "finding_headlines": [f.headline for f in brief.findings],

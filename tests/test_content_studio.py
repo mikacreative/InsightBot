@@ -268,6 +268,20 @@ class TestSunLifeLinter:
         rep_ok = lint_sunlife("永明联合 CBNData 共同发布《家庭财富趋势白皮书》，由第三方研究机构开展匿名调研。")
         assert not any(f.rule_id == "L17_DATA_COLLECTION_OPTICS" for f in rep_ok.findings)
 
+    def test_l18_competitor_mention_red(self) -> None:
+        for text in (
+            "对比友邦和保诚的分红结构，永明更有优势。",
+            "Why AIA and Prudential clients look at FWD or Manulife or AXA.",
+            "富卫、宏利与安盛近期动作频频。",
+        ):
+            rep = lint_sunlife(text)
+            assert rep.verdict == "RED", text
+            assert any(f.rule_id == "L18_COMPETITOR_MENTION" for f in rep.findings), text
+
+        clean = "35–55 岁高净值家庭评估长期保障时，第一步应厘清保证利益与非保证分红的功能边界。"
+        rep_ok = lint_sunlife(clean)
+        assert not any(f.rule_id == "L18_COMPETITOR_MENTION" for f in rep_ok.findings)
+
     def test_linter_registry_and_speed(self) -> None:
         assert get_linter("sunlife") is lint_sunlife
         noop = get_linter("unknown_brand")
@@ -351,18 +365,26 @@ def studio_env(tmp_path: Path):
                     {
                         "seed_id": "20261217-r15#1",
                         "date": "2026-12-17",
-                        "pillar": "竞品与监管",
-                        "xhs_column": "新事有明讯",
-                        "headline": "香港保监局更新分红实现率披露指引",
-                        "what_happened": ["监管要求提升长期分红披露透明度"],
-                        "highlight_mechanism": "引导市场从短期演示转向长期兑现能力",
+                        "pillar": "财富",
+                        "xhs_column": "家业有明方",
+                        "seed_eligibility": "publishable_seed",
+                        "headline": "高净值家庭如何看懂分红实现率背后的长期兑现逻辑",
+                        "what_happened": ["高净值决策者更关注长期分红结构与现金流稳健度"],
+                        "highlight_mechanism": "引导家庭从短期演示转向长期兑现能力",
                         "horizon": "1–3年长线影响：重塑投保决策标准",
                         "content_seed": {
                             "xhs_angle_title": "看分红别只看演示数字，内行先看这三行",
                             "expansion_lines": ["拆解保证与非保证结构", "说明历史实现率口径"],
                             "compliance_pitfall": "须明确分红属非保证利益，不构成回报承诺",
                         },
-                        "sources": [{"source_name": "HKIA", "title": "监管通函", "url": "https://example.com/hkia"}],
+                        "sources": [
+                            {
+                                "source_name": "行业研究",
+                                "title": "长期分红透明化观察",
+                                "url": "https://example.com/report",
+                                "one_liner": "透明披露帮助家庭理性区分保证利益与非保证红利",
+                            }
+                        ],
                         "claim": {"status": "unclaimed", "claimed_by": "", "claimed_at": "", "note": ""},
                     },
                     {
@@ -370,11 +392,34 @@ def studio_env(tmp_path: Path):
                         "date": "2026-12-16",
                         "pillar": "传承",
                         "xhs_column": "家业有明方",
+                        "seed_eligibility": "publishable_seed",
                         "headline": "跨代家族资产沟通窗口前移至 50 岁前",
                         "what_happened": ["高净值家族更早引入二代参与资产框架讨论"],
                         "content_seed": {"xhs_angle_title": "家族传承最怕的不是少算一笔账，而是开口太晚"},
                         "sources": [],
                         "claim": {"status": "claimed", "claimed_by": "Tina", "claimed_at": "2026-12-17T11:00:00+08:00", "note": "周五发文"},
+                    },
+                    {
+                        "seed_id": "20261217-r15#3",
+                        "date": "2026-12-17",
+                        "pillar": "竞品与监管",
+                        "xhs_column": "新事有明讯",
+                        "seed_eligibility": "strategy_only",
+                        "headline": "友邦新季度保费增速与保诚非银渠道分化",
+                        "what_happened": ["竞品渠道策略变化仅供内部策略参考"],
+                        "content_seed": None,
+                        "sources": [],
+                        "claim": {"status": "unclaimed", "claimed_by": "", "claimed_at": "", "note": ""},
+                    },
+                    {
+                        "seed_id": "20261217-r15#4",
+                        "date": "2026-12-15",
+                        "pillar": "财富",
+                        "xhs_column": "思考有明见",
+                        "headline": "香港保险内容为什么好做？笔记日均互动拆解",
+                        "what_happened": ["旧版历史种子未带 seed_eligibility 字段的兜底拦截测试"],
+                        "sources": [],
+                        "claim": {"status": "unclaimed", "claimed_by": "", "claimed_at": "", "note": ""},
                     },
                 ],
             },
@@ -516,6 +561,20 @@ def test_in_ui_seed_claim_and_unclaim_atomic(studio_env: dict[str, Any]) -> None
     reloaded = load_seeds(sunlife, claim_status="claimed")
     assert len(reloaded["seeds"]) == 2
 
+    # Mine filter matches only Annie's claimed seed (excludes Tina's)
+    mine_annie = load_seeds(sunlife, claim_status="mine", claimed_by_user="annie", claimed_by_display="Annie")
+    assert [s["seed_id"] for s in mine_annie["seeds"]] == ["20261217-r15#1"]
+
+    # Default load_seeds hides strategy_only + legacy competitor/agency-meta seeds
+    default_feed = load_seeds(sunlife)
+    assert default_feed["strategy_hidden_count"] == 2
+    assert {s["seed_id"] for s in default_feed["seeds"]} == {"20261217-r15#1", "20261217-r15#2"}
+
+    # include_strategy=True exposes all seeds when explicitly requested
+    all_feed = load_seeds(sunlife, include_strategy=True)
+    assert all_feed["strategy_hidden_count"] == 0
+    assert len(all_feed["seeds"]) == 4
+
     # Unclaim works cleanly
     released = claim_seed(sunlife, "20261217-r15#1", action="unclaim", actor="annie", display_name="Annie")
     assert released["claim"]["status"] == "unclaimed"
@@ -566,9 +625,31 @@ class TestWorkflows:
         assert res.workflow == "angle"
         assert res.final_verdict == "GREEN"
         assert "清透的百年内行" in captured[0][0]
+        assert "纯文字聚焦原则" in captured[0][0]
+        assert "严禁点名同业" in captured[0][0]
         assert "去永明化检验" in captured[0][0]
         assert "内行检验" in captured[0][0]
         assert "高净值家庭传承规划的三道认知盲区" in captured[0][0]
+        assert "6 页内容推进骨架" in captured[0][1]
+        assert "6 页图卡骨架" not in captured[0][1]
+
+    def test_pure_copy_prompts_zero_visual_hex_or_layout_jargon(self, studio_env: dict[str, Any]) -> None:
+        prompts: list[tuple[str, str]] = []
+
+        def fake_llm(instructions: str, prompt: str, **kwargs: Any):
+            prompts.append((instructions, prompt))
+            return ("### 纯文字底稿\n香港永明扎根香港逾 130 年，第一步先厘清家庭结构。", {"model": "mock", "elapsed_s": 0.1})
+
+        engine = WorkflowEngine(llm_caller=fake_llm)
+        for ct in ("刊物图文", "活动首发直击", "快剪脚本+配文", "报告解读"):
+            engine.run_draft(studio_env["sunlife"], brief_text="拆解家庭长期保障规划", column="家业有明方", content_type=ct)
+        engine.run_qc(studio_env["sunlife"], draft_text="香港永明扎根香港逾 130 年，第一步先梳理家庭现金流。")
+
+        forbidden_visual = ("#FFFFFF", "#FFFBF0", "#003946", "#EAB308", "视觉画面构想", "视觉形态建议", "数据图谱视觉建议", "China-HK Logo 角落位", "孤立黄圆点")
+        for sys_p, usr_p in prompts:
+            combined = sys_p + "\n" + usr_p
+            for token in forbidden_visual:
+                assert token not in combined, f"Found forbidden visual guidance token {token!r} in workflow prompt"
 
     def test_draft_workflow_red_auto_rewrite_loop(self, studio_env: dict[str, Any]) -> None:
         calls: list[str] = []
@@ -710,12 +791,13 @@ def test_fastapi_auth_isolation_redirects_and_apis(studio_env: dict[str, Any]) -
     assert client.get("/studio/hilton/api/seeds").status_code == 404
     assert client.get("/studio/nonexistent/api/seeds").status_code == 404
 
-    # Seeds list + filtering + timestamp compatibility + claim via API
-    r_seeds = client.get("/studio/sunlife/api/seeds?pillar=竞品与监管")
+    # Seeds list + default strategy filtering + claim_status=mine + claim via API
+    r_seeds = client.get("/studio/sunlife/api/seeds?xhs_column=家业有明方")
     assert r_seeds.status_code == 200
     assert r_seeds.json()["updated_at"] == "2026-12-17T10:31:00+08:00"
     assert r_seeds.json()["generated_at"] == "2026-12-17T10:31:00+08:00"
-    assert len(r_seeds.json()["seeds"]) == 1
+    assert r_seeds.json()["strategy_hidden_count"] == 2
+    assert len(r_seeds.json()["seeds"]) == 2
 
     r_claim = client.post(
         "/studio/sunlife/api/seeds/20261217-r15%231/claim",
@@ -724,6 +806,10 @@ def test_fastapi_auth_isolation_redirects_and_apis(studio_env: dict[str, Any]) -
     )
     assert r_claim.status_code == 200
     assert r_claim.json()["seed"]["claim"]["status"] == "claimed"
+
+    r_mine = client.get("/studio/sunlife/api/seeds?claim_status=mine")
+    assert r_mine.status_code == 200
+    assert [s["seed_id"] for s in r_mine.json()["seeds"]] == ["20261217-r15#1"]
 
     # Instant /api/lint endpoint
     r_lint = client.post(
@@ -800,3 +886,29 @@ def test_login_rate_limiting_and_cli_commands(studio_env: dict[str, Any], tmp_pa
     assert cli_main(["lint", "--text", "永明 1892 年始于加拿大。"]) == 1
     out_lint = json.loads(capsys.readouterr().out)
     assert out_lint["verdict"] == "RED"
+
+
+def test_minimalist_ui_static_contract() -> None:
+    app_js = (Path(__file__).resolve().parent.parent / "insightbot" / "content_studio" / "static" / "app.js").read_text(
+        encoding="utf-8"
+    )
+    # Removed tech jargon & redundant controls must stay absent
+    for removed in ("即时红线预检", "原始 Markdown", "KB 已就绪", "filter-pillar", "f-draft-pages"):
+        assert removed not in app_js, f"Removed UI control/jargon still present in app.js: {removed}"
+    # Core minimalist onboarding, 3-step pipeline, chaining & localStorage history must be present
+    for required in (
+        "① 找小红书切口",
+        "② 写 6 页初稿",
+        "③ 送审前质检",
+        "辅助：约采提纲",
+        "我现在要做什么？",
+        "填入示例试一下",
+        "带着切口去 ② 写 6 页初稿 →",
+        "送去 ③ 做送审前质检 →",
+        "我认领的",
+        "下载外发脱敏包 (.zip)",
+        "改稿复核 / 补充背景（可选）",
+        "cs_recent_runs_v1",
+        "cs_guide_collapsed_v1",
+    ):
+        assert required in app_js, f"Missing expected minimalist UI element in app.js: {required}"

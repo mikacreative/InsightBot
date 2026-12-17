@@ -124,6 +124,8 @@ def test_opt_in_taxonomy_schema_token_bump_and_enum_validation():
     assert item_props["pillar"]["enum"] == ["财富", "传承", "下一代", "健康", "竞品与监管"]
     assert item_props["xhs_column"]["enum"] == ["家业有明方", "保障有明解", "思考有明见", "时间有明迹", "新事有明讯"]
     assert "horizon" in item_props and "horizon" in item_req
+    assert "seed_eligibility" in item_props and "seed_eligibility" in item_req
+    assert item_props["seed_eligibility"]["enum"] == ["publishable_seed", "strategy_only"]
     assert "content_seed" in item_props and item_props["content_seed"]["additionalProperties"] is False
 
     # Backwards-compatible BriefPackage.from_dict on legacy JSON without new fields
@@ -163,6 +165,8 @@ def test_opt_in_taxonomy_schema_token_bump_and_enum_validation():
     assert restored.findings[0].xhs_column == ""
     assert restored.findings[0].horizon == ""
     assert restored.findings[0].content_seed is None
+    assert restored.findings[0].seed_eligibility == ""
+    assert restored.studio_url == ""
 
     # synthesize_brief bumps max_output_tokens to 12288 and deterministically validates enums
     facts = [
@@ -170,8 +174,8 @@ def test_opt_in_taxonomy_schema_token_bump_and_enum_validation():
             fact_id="F001",
             connector="web_search",
             source_name="财新",
-            title="香港经纪渠道高增长",
-            content="经纪渠道增速亮眼",
+            title="跨境家庭多元资产配置升温",
+            content="高净值家庭多元币种配置需求持续走高",
             content_level="web_article",
             url="https://example.com/1",
             published_at="2026-12-16",
@@ -179,30 +183,31 @@ def test_opt_in_taxonomy_schema_token_bump_and_enum_validation():
     ]
     fake_out = {
         "scope_line": "香港保险与高净值家庭观察",
-        "executive_summary": "渠道结构变化加速。",
-        "delta_vs_previous": "新增经纪渠道维度。",
+        "executive_summary": "跨境家庭配置结构变化加速。",
+        "delta_vs_previous": "新增多元币种配置维度。",
         "findings": [
             {
-                "section": "🏛️ 行业与竞品策略",
-                "source_subject": "香港保险经纪渠道",
-                "headline": "经纪渠道增速显著领先",
+                "section": "🌏 全球财富与跨境趋势",
+                "source_subject": "跨境高净值家庭",
+                "headline": "多币种底仓成35-55岁家庭配置共识",
                 "claim_type": "trend",
-                "what_happened": ["经纪渠道同比明显扩张"],
-                "highlight_mechanism": "多元配置需求外溢",
-                "brand_relevance": "强化高净值中介专业赋能",
+                "what_happened": ["家庭资产配置从单一收益转向跨币种稳健底座"],
+                "highlight_mechanism": "多元币种缓冲周期波动",
+                "brand_relevance": "强化高净值家庭长期规划内容",
                 "boundary": "单季口径",
-                "discussion_question": "中介内容支持如何前置？",
+                "discussion_question": "多币种内容如何切入？",
                 "fact_ids": ["F001"],
-                "source_takeaways": [{"fact_id": "F001", "one_liner": "公开财报数据"}],
+                "source_takeaways": [{"fact_id": "F001", "one_liner": "公开调研数据"}],
                 "visual": {"kind": "none", "title": "", "subtitle": "", "unit": "", "bars": [], "columns": [], "rows": [], "steps": []},
                 "delta_note": "",
-                "pillar": "竞品与监管",
-                "xhs_column": "新事有明讯",
-                "horizon": "1–3 年长线影响：渠道结构重塑",
+                "pillar": "财富",
+                "xhs_column": "家业有明方",
+                "horizon": "1–3 年长线影响：配置结构重塑",
+                "seed_eligibility": "publishable_seed",
                 "content_seed": {
-                    "xhs_angle_title": "香港保险渠道变天：高净值家庭在找什么？",
-                    "expansion_lines": ["对比银保与独立经纪的服务差异", "拆解跨境家庭最在意的3个问题"],
-                    "compliance_pitfall": "不贬损同业渠道，不承诺分红实现率",
+                    "xhs_angle_title": "35岁后重构家庭底仓：多币种配置在防什么？",
+                    "expansion_lines": ["对比单一币种与跨周期配置韧性", "拆解跨境家庭最在意的3个问题"],
+                    "compliance_pitfall": "不承诺分红实现率与具体收益",
                 },
             },
             {
@@ -222,6 +227,7 @@ def test_opt_in_taxonomy_schema_token_bump_and_enum_validation():
                 "pillar": "非法支柱枚举",
                 "xhs_column": "不存在栏目",
                 "horizon": "短期观察",
+                "seed_eligibility": "publishable_seed",
                 "content_seed": {
                     "xhs_angle_title": "测试标题",
                     "expansion_lines": ["线1"],
@@ -244,14 +250,19 @@ def test_opt_in_taxonomy_schema_token_bump_and_enum_validation():
         )
 
     assert captured_kwargs["max_output_tokens"] == 12288
-    assert brief.findings[0].pillar == "竞品与监管"
-    assert brief.findings[0].xhs_column == "新事有明讯"
-    assert brief.findings[0].horizon == "1–3 年长线影响：渠道结构重塑"
-    assert brief.findings[0].content_seed is not None
-    assert brief.findings[0].content_seed.xhs_angle_title.startswith("香港保险渠道变天")
+    assert brief.findings[0].pillar == ""  # sorted by section order: 🏡 高净值家庭议题 comes before 🌏 全球财富与跨境趋势
+    by_hl = {f.headline: f for f in brief.findings}
+    f_wealth = by_hl["多币种底仓成35-55岁家庭配置共识"]
+    assert f_wealth.pillar == "财富"
+    assert f_wealth.xhs_column == "家业有明方"
+    assert f_wealth.horizon == "1–3 年长线影响：配置结构重塑"
+    assert f_wealth.seed_eligibility == "publishable_seed"
+    assert f_wealth.content_seed is not None
+    assert f_wealth.content_seed.xhs_angle_title.startswith("35岁后重构家庭底仓")
     # Invalid enums deterministically cleared
-    assert brief.findings[1].pillar == ""
-    assert brief.findings[1].xhs_column == ""
+    f_invalid = by_hl["无效枚举应被确定性清空"]
+    assert f_invalid.pillar == ""
+    assert f_invalid.xhs_column == ""
 
 
 # ---------------- 2. Biweekly Schedule & Control Tower ----------------
@@ -623,6 +634,7 @@ def test_renderer_archive_exports_and_mail_claim_loop(tmp_path: Path):
         edition="biweekly_podcast_book",
         edition_title="播客与书单深潜专刊",
         archive_url="https://mika.wang/ops-test/briefs/sunlife-archive.html",
+        studio_url="https://mika.wang/sunlife-studio/",
     )
     brief2 = models.BriefPackage.from_dict({
         **brief1.to_dict(),
@@ -660,7 +672,9 @@ def test_renderer_archive_exports_and_mail_claim_loop(tmp_path: Path):
         assert "R14" not in page
         assert "Profile" not in page
 
-    assert "认领 #1" in mail_html and "认领 #1" in mail_text
+    assert "去永明内容工作台直接开工 →" in mail_html and "去永明内容工作台直接开工 →" in ev_html
+    assert "https://mika.wang/sunlife-studio/" in mail_html and "https://mika.wang/sunlife-studio/" in ev_html
+    assert "认领 #1" not in mail_html and "认领 #1" not in mail_text
     assert "seed-card" in ev_html
     assert "精选书单" in ev_html and "播客全文精炼" in ev_html
     assert "3–5 年长线趋势：长寿规划刚需化" in ev_html
@@ -871,3 +885,269 @@ def test_sunlife_presets_yaml_integrity():
     schema = synthesizer._build_synthesis_schema({"procedural": patch_doc["procedural_patch"]})
     assert len(schema["properties"]["findings"]["items"]["properties"]["pillar"]["enum"]) == 5
     assert len(schema["properties"]["findings"]["items"]["properties"]["xhs_column"]["enum"]) == 5
+    assert patch_doc["delivery_patch"]["studio_url"] == "https://mika.wang/sunlife-studio/"
+
+
+# ---------------- 8. Plan v4 Module A: Competitor/Strategy Routing & Studio CTA ----------------
+
+
+def test_classify_seed_eligibility_and_synthesis_gating():
+    # Strategy-only cases: competitor brands, agency meta, tax rumors, pillar, declared
+    strategy_cases = [
+        {"headline": "友邦说中国第一增长引擎在内地", "source_subject": "友邦", "pillar": "财富"},
+        {"headline": "富卫加码大湾区高端医疗网络", "source_subject": "富卫", "pillar": "健康"},
+        {"headline": "香港保险内容为什么好做？", "source_subject": "行业观察", "pillar": "财富"},
+        {"headline": "保诚：征税传闻引热议", "source_subject": "保诚", "pillar": "传承"},
+        {"headline": "海外税务筹划查税传闻解读", "source_subject": "跨境动态", "pillar": "传承"},
+        {"headline": "小红书笔记日均曝光与投流起号打法", "source_subject": "运营拆解", "pillar": "财富"},
+        {"headline": "AIA 与 FWD 渠道新政对比", "source_subject": "行业", "pillar": "财富"},
+        {"headline": "Manulife / AXA / 万通 / 周大福人寿动作", "source_subject": "行业", "pillar": "财富"},
+        {"headline": "香港保监局发布新指引", "source_subject": "监管动态", "pillar": "竞品与监管"},
+        {"headline": "高净值长寿医学进展", "source_subject": "学术研究", "pillar": "健康", "seed_eligibility": "strategy_only"},
+        {
+            "headline": "高净值家庭资产配置观察",
+            "source_subject": "行业报告",
+            "pillar": "财富",
+            "content_seed": {"xhs_angle_title": "保诚分红策略对比解读"},
+        },
+    ]
+    for case in strategy_cases:
+        assert synthesizer.classify_seed_eligibility(case) == "strategy_only", f"Should be strategy_only: {case}"
+
+    # Publishable 4-pillar HNW cases (zero competitor names, zero agency meta, zero tax rumors)
+    publishable_cases = [
+        {"headline": "45岁后健康寿命剪刀差成高净值新焦虑", "source_subject": "《超越百岁》", "pillar": "健康"},
+        {"headline": "跨代传承中家族宪章如何避免内耗", "source_subject": "家族治理研究", "pillar": "传承"},
+        {"headline": "多阶段人生下国际教育家庭如何重算留白", "source_subject": "《百岁人生》", "pillar": "下一代"},
+        {"headline": "守富与创富的两套逻辑：留出家庭容错空间", "source_subject": "《金钱心理学》", "pillar": "财富"},
+    ]
+    for case in publishable_cases:
+        assert synthesizer.classify_seed_eligibility(case) == "publishable_seed", f"Should be publishable_seed: {case}"
+
+    # synthesize_brief forces strategy_only and clears content_seed even if LLM mistakenly marks publishable_seed
+    prof = _sunlife_profile()
+    facts = [
+        models.TextFact(
+            fact_id="F001",
+            connector="web_search",
+            source_name="财经",
+            title="友邦与保诚渠道动态",
+            content="公开行业新闻",
+            content_level="web_article",
+            url="https://example.com/comp",
+            published_at="2026-12-17",
+        )
+    ]
+    fake_out = {
+        "scope_line": "公开行业动态",
+        "executive_summary": "同业竞争加剧。",
+        "delta_vs_previous": "新观察。",
+        "findings": [
+            {
+                "section": "🏛️ 行业与竞品策略",
+                "source_subject": "友邦 AIA",
+                "headline": "友邦说中国第一增长动力来自代理团队",
+                "claim_type": "case",
+                "what_happened": ["公开渠道数据更新"],
+                "highlight_mechanism": "高产能队伍建设",
+                "brand_relevance": "仅供内部策略对标",
+                "boundary": "单季口径",
+                "discussion_question": "我方如何差异化？",
+                "fact_ids": ["F001"],
+                "source_takeaways": [{"fact_id": "F001", "one_liner": "财报披露"}],
+                "visual": {"kind": "none", "title": "", "subtitle": "", "unit": "", "bars": [], "columns": [], "rows": [], "steps": []},
+                "delta_note": "",
+                "pillar": "竞品与监管",
+                "xhs_column": "新事有明讯",
+                "horizon": "1–2 年渠道竞争",
+                "seed_eligibility": "publishable_seed",  # Deliberate LLM mistake -> must be overridden!
+                "content_seed": {
+                    "xhs_angle_title": "友邦为什么这么强？",
+                    "expansion_lines": ["不应保留的切口"],
+                    "compliance_pitfall": "避坑",
+                },
+            }
+        ],
+    }
+    with patch.object(synthesizer.dmx_llm, "call_json", return_value=(fake_out, {"cost": "¥0.01"})):
+        brief = synthesizer.synthesize_brief(
+            prof, [], facts, [], [models.ConnectorStatus("web_search", "ok", 1)],
+            issue_id="20261217-r18", round_label="R18", window_label="近14天",
+        )
+    assert len(brief.findings) == 1
+    assert brief.findings[0].seed_eligibility == "strategy_only"
+    assert brief.findings[0].content_seed is None
+
+
+def test_archive_eligibility_backfill_renderer_strategy_only_and_cli_studio_url(tmp_path: Path):
+    state_root = tmp_path / "projects"
+    pdir = state_root / "sunlife"
+    prof = _sunlife_profile()
+    prof["delivery"]["studio_url"] = "https://mika.wang/sunlife-studio/"
+    models.save_profile(pdir, prof)
+
+    # Write a legacy historical brief.json WITHOUT `seed_eligibility` field (1 competitor + 1 HNW)
+    legacy_brief = {
+        "project_id": "sunlife",
+        "display_name": "Sun Life 香港永明金融",
+        "issue_id": "20261216-r14-legacy",
+        "round_label": "R14",
+        "generated_at": "2026-12-16T10:30:00+08:00",
+        "window_label": "近14天",
+        "scope_line": "历史回填测试",
+        "profile_rev": "20261216-01",
+        "adjustment_banner": "",
+        "executive_summary": "综述",
+        "delta_vs_previous": "对比",
+        "evidence_url": "https://mika.wang/ops-test/briefs/legacy.html",
+        "edition": "daily",
+        "edition_title": "市场与策略简报",
+        "findings": [
+            {
+                "finding_id": "finding-1",
+                "source_subject": "保诚",
+                "headline": "保诚：征税传闻后的市场情绪观察",
+                "claim_type": "signal",
+                "what_happened": ["市场关注跨境税务讨论"],
+                "highlight_mechanism": "敏感议题放大讨论",
+                "brand_relevance": "内部关注口径边界",
+                "boundary": "公开讨论",
+                "discussion_question": "如何回应？",
+                "fact_ids": [],
+                "pillar": "竞品与监管",
+                "xhs_column": "新事有明讯",
+                "content_seed": {
+                    "xhs_angle_title": "不应暴露给写手的竞品切口",
+                    "expansion_lines": ["不应暴露1"],
+                    "compliance_pitfall": "避坑",
+                },
+            },
+            {
+                "finding_id": "finding-2",
+                "source_subject": "长寿医学研究",
+                "headline": "45岁高净值家庭健康储备时间线",
+                "claim_type": "insight",
+                "what_happened": ["预防医学支出占比逐年提升"],
+                "highlight_mechanism": "前置干预降低尾部风险",
+                "brand_relevance": "契合健康支柱长线科普",
+                "boundary": "公开报告",
+                "discussion_question": "切口如何落地？",
+                "fact_ids": [],
+                "pillar": "健康",
+                "xhs_column": "思考有明见",
+                "content_seed": {
+                    "xhs_angle_title": "45岁后家庭健康预算怎么排？",
+                    "expansion_lines": ["拆解三阶段健康缓冲"],
+                    "compliance_pitfall": "不作医疗诊断承诺",
+                },
+            },
+        ],
+        "text_facts": [],
+        "metric_facts": [],
+        "connector_statuses": [],
+        "active_guidelines": [],
+    }
+    idir = pdir / "issues" / "20261216-r14-legacy"
+    idir.mkdir(parents=True, exist_ok=True)
+    (idir / "brief.json").write_text(json.dumps(legacy_brief, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # Archive rebuild must backfill seed_eligibility & strip content_seed on strategy_only
+    archive.rebuild_archive_and_exports(pdir, publish_web=False)
+    latest = json.loads((pdir / "exports" / "seeds_latest.json").read_text(encoding="utf-8"))
+    by_id = {s["seed_id"]: s for s in latest["seeds"]}
+
+    comp_seed = by_id["20261216-r14-legacy:finding-1"]
+    assert comp_seed["seed_eligibility"] == "strategy_only"
+    assert comp_seed["content_seed"]["xhs_angle_title"] == ""
+    assert comp_seed["content_seed"]["expansion_lines"] == []
+
+    hnw_seed = by_id["20261216-r14-legacy:finding-2"]
+    assert hnw_seed["seed_eligibility"] == "publishable_seed"
+    assert hnw_seed["content_seed"]["xhs_angle_title"] == "45岁后家庭健康预算怎么排？"
+
+    arch_html = (pdir / "exports" / "sunlife-archive.html").read_text(encoding="utf-8")
+    assert "仅看可发选题" in arch_html and "含策略参考" in arch_html
+    assert "策略参考" in arch_html and "可发选题" in arch_html
+    assert "不应暴露给写手的竞品切口" not in arch_html
+
+    # Renderer hides content_seed and renders `仅供策略参考` on strategy_only + studio_url CTA
+    brief_obj = models.BriefPackage.from_dict(legacy_brief)
+    brief_obj.studio_url = "https://mika.wang/sunlife-studio/"
+    brief_obj.findings[0].seed_eligibility = "strategy_only"
+    brief_obj.findings[1].seed_eligibility = "publishable_seed"
+
+    email_html = renderer.render_email_html(brief_obj)
+    email_text = renderer.render_email_text(brief_obj)
+    ev_html = renderer.render_evidence_html(brief_obj)
+
+    for view in (email_html, email_text, ev_html):
+        assert "仅供策略参考" in view
+        assert "不应暴露给写手的竞品切口" not in view
+        assert "45岁后家庭健康预算怎么排？" in view
+        assert "去永明内容工作台直接开工 →" in view
+        assert "https://mika.wang/sunlife-studio/" in view
+        assert "认领 #1" not in view
+
+    # cli.run_issue hydrates brief.studio_url from profile.delivery.studio_url
+    fake_facts = [
+        models.TextFact(
+            fact_id="F001",
+            connector="web_search",
+            source_name="财新",
+            title="长寿健康观察",
+            content="正文",
+            content_level="web_article",
+            url="https://example.com/h1",
+            published_at="2026-12-17",
+        )
+    ]
+    fake_llm = {
+        "scope_line": "观察",
+        "executive_summary": "总结",
+        "delta_vs_previous": "对比",
+        "findings": [
+            {
+                "section": "🏡 高净值家庭议题",
+                "source_subject": "长寿医学",
+                "headline": "健康储备提前至45岁",
+                "claim_type": "insight",
+                "what_happened": ["早筛与预防支出上升"],
+                "highlight_mechanism": "前置干预",
+                "brand_relevance": "健康内容契合",
+                "boundary": "单源",
+                "discussion_question": "如何切入？",
+                "fact_ids": ["F001"],
+                "source_takeaways": [{"fact_id": "F001", "one_liner": "公开资料"}],
+                "visual": {"kind": "none", "title": "", "subtitle": "", "unit": "", "bars": [], "columns": [], "rows": [], "steps": []},
+                "delta_note": "",
+                "pillar": "健康",
+                "xhs_column": "思考有明见",
+                "horizon": "长期趋势",
+                "seed_eligibility": "publishable_seed",
+                "content_seed": {
+                    "xhs_angle_title": "45岁健康预算清单",
+                    "expansion_lines": ["要点1"],
+                    "compliance_pitfall": "不作医疗诊断",
+                },
+            }
+        ],
+    }
+    with (
+        patch.object(cli, "collect_all", return_value=(fake_facts, [], [models.ConnectorStatus("web_search", "ok", 1)])),
+        patch.object(synthesizer.dmx_llm, "call_json", return_value=(fake_llm, {"cost": "¥0.01"})),
+        patch.object(cli, "send_brief_email", return_value="<msg-studio-cta@foxmail.com>"),
+    ):
+        run_res = cli.run_issue(
+            "sunlife",
+            edition="daily",
+            send_email=False,
+            publish_web=False,
+            poll_replies_first=False,
+            state_root=state_root,
+            today=dt.date(2026, 12, 17),
+        )
+    assert run_res["studio_url"] == "https://mika.wang/sunlife-studio/"
+    saved_email = (Path(run_res["local_dir"]) / "email.html").read_text(encoding="utf-8")
+    saved_ev = (Path(run_res["local_dir"]) / "evidence.html").read_text(encoding="utf-8")
+    assert "去永明内容工作台直接开工 →" in saved_email
+    assert "去永明内容工作台直接开工 →" in saved_ev

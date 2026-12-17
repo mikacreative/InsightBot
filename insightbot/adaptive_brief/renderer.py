@@ -228,8 +228,16 @@ def render_email_html(brief: BriefPackage, *, internal_mode: bool = True) -> str
             if f.xhs_column
             else ""
         )
+        is_strategy_only = f.seed_eligibility == "strategy_only"
+        strategy_pill = (
+            "<span style='display:inline-block;font-size:10.5px;font-weight:700;color:#475569;"
+            "background:#f1f5f9;border:1px solid #cbd5e1;padding:1px 8px;border-radius:999px;margin-right:4px;'>"
+            "仅供策略参考</span>"
+            if is_strategy_only
+            else ""
+        )
         seed_teaser_html = ""
-        if f.content_seed and f.content_seed.xhs_angle_title:
+        if (not is_strategy_only) and f.content_seed and f.content_seed.xhs_angle_title:
             jump_part = (
                 f" &nbsp;<a href='{_esc(anchor_url)}' style='color:#0b3b3c;font-weight:600;text-decoration:none;'>展开与避坑 →</a>"
                 if anchor_url
@@ -261,7 +269,7 @@ def render_email_html(brief: BriefPackage, *, internal_mode: bool = True) -> str
                 "<div style='margin-bottom:6px;'>"
                 f"<span style='display:inline-block;font-size:10.5px;font-weight:700;color:{fg};background:{bg};"
                 f"padding:2px 8px;border-radius:999px;margin-right:6px;'>0{idx} · {label}</span>"
-                f"{pillar_pill}{column_pill}{subject_pill}"
+                f"{strategy_pill}{pillar_pill}{column_pill}{subject_pill}"
                 "</div>"
                 f"<div style='font-size:15.5px;font-weight:700;color:#0f172a;line-height:1.4;margin-bottom:7px;'>{_esc(f.headline)}</div>"
                 f"<div style='font-size:13px;line-height:1.6;color:#334155;margin-bottom:8px;'>{_esc(facts_text)}</div>"
@@ -291,7 +299,7 @@ def render_email_html(brief: BriefPackage, *, internal_mode: bool = True) -> str
                 "<div style='margin-bottom:8px;'>"
                 f"<span style='display:inline-block;font-size:11px;font-weight:700;color:{fg};background:{bg};"
                 f"padding:2px 9px;border-radius:999px;margin-right:6px;'>0{idx} · {label}</span>"
-                f"{pillar_pill}{column_pill}{subject_pill}"
+                f"{strategy_pill}{pillar_pill}{column_pill}{subject_pill}"
                 "</div>"
                 f"<div style='font-size:17px;font-weight:700;color:#0f172a;line-height:1.4;margin-bottom:10px;'>{_esc(f.headline)}</div>"
                 f"<ul style='margin:0 0 10px 18px;padding:0;'>{bullets_html}</ul>"
@@ -335,23 +343,33 @@ def render_email_html(brief: BriefPackage, *, internal_mode: bool = True) -> str
         else ""
     )
 
+    studio_cta_footer_html = (
+        "<div style='margin-bottom:12px;'>"
+        f"<a href='{_esc(brief.studio_url)}' style='display:inline-block;background:#d99b00;color:#ffffff;"
+        "font-size:13.5px;font-weight:700;padding:10px 20px;border-radius:7px;text-decoration:none;'>"
+        "去永明内容工作台直接开工 →</a>"
+        "</div>"
+        if _is_http_url(brief.studio_url)
+        else ""
+    )
+
     archive_link_html = (
         "<div style='margin-bottom:8px;'>"
         f"<a href='{_esc(brief.archive_url)}' style='color:#0b3b3c;font-weight:700;text-decoration:underline;'>"
-        "打开历史简报与选题归档库（按支柱/栏目/认领状态筛选）→</a>"
+        "打开历史简报与选题归档库（按支柱/栏目/可发状态筛选）→</a>"
         "</div>"
         if _is_http_url(brief.archive_url)
         else ""
     )
 
     reply_footer = (
+        f"{studio_cta_footer_html}"
         f"{archive_link_html}"
         "<div style='margin-bottom:6px;'>"
-        "<strong>快速认领选题：</strong>直接回复「<code>认领 #1 备注</code>」或「<code>释放 #1</code>」即可标记对应选题归属；"
-        "回复其他意见可调整下期观察方向。"
+        "<strong>直接回复本邮件即可调整下期方向</strong>（例如拓宽维度、追问某一趋势或切换重点人群）。"
         "</div>"
         if internal_mode
-        else archive_link_html
+        else f"{studio_cta_footer_html}{archive_link_html}"
     )
 
     return f"""<!doctype html>
@@ -410,21 +428,24 @@ def render_email_text(brief: BriefPackage) -> str:
         if f.section and f.section != cur_sec:
             cur_sec = f.section
             lines.append(f"=== {cur_sec} ===")
-        tags = [t for t in (f.pillar, f.xhs_column, f.source_subject) if t]
+        is_strategy_only = f.seed_eligibility == "strategy_only"
+        tags = [t for t in (("仅供策略参考" if is_strategy_only else ""), f.pillar, f.xhs_column, f.source_subject) if t]
         tag_str = " | ".join(tags)
         lines.append(f"{idx}. [{tag_str}] {f.headline}")
         for b in f.what_happened:
             lines.append(f"   - {b}")
         lines.append(f"   对 {brand_label} 启示：{f.brand_relevance}")
-        if f.content_seed and f.content_seed.xhs_angle_title:
+        if (not is_strategy_only) and f.content_seed and f.content_seed.xhs_angle_title:
             lines.append(f"   小红书选题切口：{f.content_seed.xhs_angle_title}")
         lines.append("")
     if brief.evidence_url:
         lines.append(f"完整只读报告页：{brief.evidence_url}")
+    if _is_http_url(brief.studio_url):
+        lines.append(f"去永明内容工作台直接开工 → {brief.studio_url}")
     if _is_http_url(brief.archive_url):
         lines.append(f"历史简报与选题归档库：{brief.archive_url}")
     lines.append("")
-    lines.append("直接回复「认领 #1 备注」可认领对应选题，或回复其他建议调整下期方向。")
+    lines.append("直接回复本邮件即可调整下期方向。")
     return "\n".join(lines)
 
 
@@ -521,12 +542,16 @@ def render_evidence_html(brief: BriefPackage) -> str:
         bullets = "".join(f"<li>{_esc(b)}</li>" for b in f.what_happened)
         visual_html = _render_visual_web(f.visual)
         sources_html = _render_source_list_and_quotes(f.fact_ids, f.source_takeaways, fmap)
+        is_strategy_only = f.seed_eligibility == "strategy_only"
+        strategy_tag = "<span class='pill pill-strategy'>仅供策略参考</span>" if is_strategy_only else ""
         subj = f"<span class='pill'>{_esc(f.source_subject)}</span>" if f.source_subject else ""
         pillar_tag = f"<span class='pill pill-pillar'>{_esc(f.pillar)}</span>" if f.pillar else ""
         col_tag = f"<span class='pill pill-col'>{_esc(f.xhs_column)}</span>" if f.xhs_column else ""
         horizon_tag = f"<span class='pill pill-horizon'>{_esc(f.horizon)}</span>" if f.horizon else ""
         seed_card_html = ""
-        if f.content_seed and (f.content_seed.xhs_angle_title or f.content_seed.expansion_lines or f.content_seed.compliance_pitfall):
+        if (not is_strategy_only) and f.content_seed and (
+            f.content_seed.xhs_angle_title or f.content_seed.expansion_lines or f.content_seed.compliance_pitfall
+        ):
             exp_lis = "".join(f"<li>{_esc(line)}</li>" for line in f.content_seed.expansion_lines)
             pitfall_html = (
                 f"<div class='seed-pitfall'><strong>合规避坑：</strong>{_esc(f.content_seed.compliance_pitfall)}</div>"
@@ -543,7 +568,7 @@ def render_evidence_html(brief: BriefPackage) -> str:
             )
         finding_sections.append(
             f"<section id='{_esc(f.finding_id)}' class='finding-sec'>"
-            f"<div class='sec-head'><span class='badge' style='color:{fg};background:{bg};'>0{idx} · {label}</span>{pillar_tag}{col_tag}{subj}{horizon_tag}</div>"
+            f"<div class='sec-head'><span class='badge' style='color:{fg};background:{bg};'>0{idx} · {label}</span>{strategy_tag}{pillar_tag}{col_tag}{subj}{horizon_tag}</div>"
             f"<h2>{_esc(f.headline)}</h2>"
             f"<ul class='bullets'>{bullets}</ul>"
             + (
@@ -602,9 +627,18 @@ def render_evidence_html(brief: BriefPackage) -> str:
         + "</tr>"
         for tf in brief.text_facts
     )
+    header_action_links: list[str] = []
+    if _is_http_url(brief.studio_url):
+        header_action_links.append(
+            f"<a class='studio-cta' href='{_esc(brief.studio_url)}' target='_blank' rel='noopener noreferrer'>去永明内容工作台直接开工 →</a>"
+        )
+    if _is_http_url(brief.archive_url):
+        header_action_links.append(
+            f"<a class='archive-link' href='{_esc(brief.archive_url)}'>← 历史简报与选题归档库</a>"
+        )
     archive_header_pill = (
-        f"<a class='archive-link' href='{_esc(brief.archive_url)}'>← 历史简报与选题归档库</a>"
-        if _is_http_url(brief.archive_url)
+        f"<div class='header-actions'>{''.join(header_action_links)}</div>"
+        if header_action_links
         else ""
     )
 
@@ -638,7 +672,11 @@ h3{{margin:0 0 8px;font-size:16px;color:var(--brand)}}
 .pill-pillar{{background:#e6f4f4;color:var(--brand)}}
 .pill-col{{background:#fef3c7;color:#92400e}}
 .pill-horizon{{background:#eef2ff;color:#3730a3}}
-.archive-link{{display:inline-block;margin-top:10px;font-size:12.5px;font-weight:700;color:var(--brand);background:#eef6f6;padding:4px 12px;border-radius:999px;text-decoration:none}}
+.pill-strategy{{background:#f1f5f9;color:#475569;border:1px solid #cbd5e1}}
+.header-actions{{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:12px}}
+.studio-cta{{display:inline-block;font-size:13px;font-weight:700;color:#ffffff;background:var(--gold);padding:6px 15px;border-radius:8px;text-decoration:none}}
+.studio-cta:hover{{opacity:.92}}
+.archive-link{{display:inline-block;font-size:12.5px;font-weight:700;color:var(--brand);background:#eef6f6;padding:6px 13px;border-radius:999px;text-decoration:none}}
 .archive-link:hover{{background:#dceeee}}
 .seed-card{{background:#f0fdf4;border:1px solid #bbf7d0;border-left:4px solid #15803d;border-radius:0 9px 9px 0;padding:13px 16px;margin:12px 0 14px}}
 .seed-kicker{{font-size:11px;font-weight:700;color:#15803d;letter-spacing:.05em;text-transform:uppercase;margin-bottom:4px}}

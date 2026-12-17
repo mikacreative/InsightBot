@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -174,6 +175,57 @@ SYNTHESIS_SCHEMA: dict[str, Any] = {
 }
 
 
+COMPETITOR_BRAND_RE = re.compile(
+    r"(?:友邦|(?<![A-Za-z])AIA(?![A-Za-z])|保诚|Prudential|富卫|(?<![A-Za-z])FWD(?![A-Za-z])|"
+    r"宏利|Manulife|安盛|(?<![A-Za-z])AXA(?![A-Za-z])|万通|周大福)",
+    re.I,
+)
+AGENCY_META_RE = re.compile(
+    r"(?:笔记日均|内容为什么好做|投流|起号|小红书运营|内容运营方法)",
+    re.I,
+)
+TAX_RUMOR_RE = re.compile(r"(?:征税传闻|查税传闻)", re.I)
+
+
+def classify_seed_eligibility(finding_or_dict: Any, *, declared: str = "") -> str:
+    """Deterministically route findings into ``publishable_seed`` vs ``strategy_only``.
+
+    Any competitor brand news, agency/ops meta discussion, unverified tax/regulatory rumor,
+    ``竞品与监管`` pillar item, or explicitly declared ``strategy_only`` item is forced to
+    ``strategy_only`` so it stays in the strategy brief without leaking into XHS content seeds.
+    """
+    if isinstance(finding_or_dict, dict):
+        get_val = finding_or_dict.get
+    else:
+        get_val = lambda k, default="": getattr(finding_or_dict, k, default)
+
+    declared_val = str(declared or get_val("seed_eligibility") or "").strip().lower()
+    if declared_val == "strategy_only":
+        return "strategy_only"
+
+    pillar = str(get_val("pillar") or "").strip()
+    if pillar == "竞品与监管":
+        return "strategy_only"
+
+    headline = str(get_val("headline") or "").strip()
+    source_subject = str(get_val("source_subject") or "").strip()
+    raw_seed = get_val("content_seed")
+    if isinstance(raw_seed, ContentSeed):
+        xhs_angle_title = raw_seed.xhs_angle_title
+    elif isinstance(raw_seed, dict):
+        xhs_angle_title = str(raw_seed.get("xhs_angle_title") or "").strip()
+    else:
+        xhs_angle_title = ""
+
+    for text in (headline, source_subject, xhs_angle_title):
+        if not text:
+            continue
+        if COMPETITOR_BRAND_RE.search(text) or AGENCY_META_RE.search(text) or TAX_RUMOR_RE.search(text):
+            return "strategy_only"
+
+    return "publishable_seed"
+
+
 def _extract_taxonomy_config(profile: dict[str, Any]) -> dict[str, Any]:
     """Extract opt-in structured taxonomy & content_seed config from ``profile.procedural.taxonomy``."""
     procedural = profile.get("procedural") if isinstance(profile.get("procedural"), dict) else {}
@@ -220,22 +272,36 @@ def _build_synthesis_schema(profile: dict[str, Any]) -> dict[str, Any]:
         req.append("horizon")
 
     if tax["enable_content_seed"]:
+        props["seed_eligibility"] = {
+            "type": "string",
+            "enum": ["publishable_seed", "strategy_only"],
+            "description": (
+                "选题可发属性：仅当该条面向35-55岁高净值家庭4大支柱（财富/传承/下一代/健康）且零同业竞品名、"
+                "非运营/投流元讨论、非未核实征税/查税传闻时填 publishable_seed；"
+                "凡涉及竞品（友邦/AIA/保诚/Prudential/富卫/FWD/宏利/Manulife/安盛/AXA/万通/周大福）、"
+                "竞品与监管支柱、笔记日均/起号/投流/小红书运营方法、或征税/查税传闻，一律填 strategy_only。"
+            ),
+        }
+        req.append("seed_eligibility")
         props["content_seed"] = {
             "type": "object",
-            "description": "面向社媒内容团队的可落地选题种子（极致精炼，严格控字数）。",
+            "description": (
+                "面向社媒内容团队的可落地选题种子（极致精炼，严格控字数）。"
+                "当 seed_eligibility 为 strategy_only 时必须留空（xhs_angle_title=''，expansion_lines=[]，compliance_pitfall=''）。"
+            ),
             "properties": {
                 "xhs_angle_title": {
                     "type": "string",
-                    "description": "可直接用作小红书切口的标题方向（严格不超过24字）。",
+                    "description": "可直接用作小红书切口的标题方向（严禁出现任何同业竞品名；strategy_only 时填空字符串；否则严格不超过24字）。",
                 },
                 "expansion_lines": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "2条核心展开抓手（每条严格不超过45字）。",
+                    "description": "2条核心展开抓手（strategy_only 时填空数组；否则每条严格不超过45字）。",
                 },
                 "compliance_pitfall": {
                     "type": "string",
-                    "description": "1句具体合规/口径避坑提醒（严格不超过48字）。",
+                    "description": "1句具体合规/口径避坑提醒（strategy_only 时填空字符串；否则严格不超过48字）。",
                 },
             },
             "required": ["xhs_angle_title", "expansion_lines", "compliance_pitfall"],
@@ -377,7 +443,13 @@ def synthesize_brief(
     if tax["enable_horizon"]:
         tax_parts.append("`horizon` 写清时间周期影响（≤36字）")
     if tax["enable_content_seed"]:
-        tax_parts.append("`content_seed` 给1句小红书切口标题（≤24字）、2条展开抓手（每条≤45字）和1句具体合规避坑提醒（≤48字）")
+        tax_parts.append(
+            "`seed_eligibility` 严格区分 `publishable_seed` 与 `strategy_only`："
+            "凡竞品动向（友邦/AIA/保诚/Prudential/富卫/FWD/宏利/Manulife/安盛/AXA/万通/周大福）、"
+            "运营/投流/起号元讨论或未核实征税/查税传闻必须标 `strategy_only` 且 `content_seed` 留空；"
+            "仅面向35-55岁高净值家庭4大支柱真问题且零竞品名的条目标 `publishable_seed` 并生成 `content_seed`"
+            "（1句小红书切口标题 ≤24字、2条展开抓手每条 ≤45字、1句合规避坑提醒 ≤48字）"
+        )
     if tax_parts:
         taxonomy_rule = f"9. **结构化归类与选题种子**：{'；'.join(tax_parts)}。\n"
 
@@ -487,29 +559,36 @@ def synthesize_brief(
         if seed is not None:
             seed.expansion_lines = seed.expansion_lines[:3]
 
-        grounded_findings.append(
-            Finding(
-                finding_id=f"finding-{len(grounded_findings) + 1}",
-                source_subject=str(item.get("source_subject") or "").strip(),
-                headline=str(item.get("headline") or "").strip(),
-                claim_type=str(item.get("claim_type") or "trend"),
-                what_happened=bullets,
-                highlight_mechanism=mechanism,
-                brand_relevance=str(item.get("brand_relevance") or "").strip(),
-                boundary=str(item.get("boundary") or "").strip(),
-                discussion_question=str(item.get("discussion_question") or "").strip(),
-                fact_ids=cited,
-                source_takeaways=takeaways,
-                visual=_parse_visual(item.get("visual")),
-                delta_note=str(item.get("delta_note") or "").strip(),
-                judgment=summary_line,
-                section=sec_name,
-                pillar=pillar,
-                xhs_column=xhs_column,
-                horizon=horizon,
-                content_seed=seed,
-            )
+        finding_obj = Finding(
+            finding_id=f"finding-{len(grounded_findings) + 1}",
+            source_subject=str(item.get("source_subject") or "").strip(),
+            headline=str(item.get("headline") or "").strip(),
+            claim_type=str(item.get("claim_type") or "trend"),
+            what_happened=bullets,
+            highlight_mechanism=mechanism,
+            brand_relevance=str(item.get("brand_relevance") or "").strip(),
+            boundary=str(item.get("boundary") or "").strip(),
+            discussion_question=str(item.get("discussion_question") or "").strip(),
+            fact_ids=cited,
+            source_takeaways=takeaways,
+            visual=_parse_visual(item.get("visual")),
+            delta_note=str(item.get("delta_note") or "").strip(),
+            judgment=summary_line,
+            section=sec_name,
+            pillar=pillar,
+            xhs_column=xhs_column,
+            horizon=horizon,
+            content_seed=seed,
+            seed_eligibility=str(item.get("seed_eligibility") or "").strip(),
         )
+        eligibility = classify_seed_eligibility(
+            finding_obj,
+            declared=str(item.get("seed_eligibility") or "").strip(),
+        )
+        finding_obj.seed_eligibility = eligibility
+        if eligibility == "strategy_only":
+            finding_obj.content_seed = None
+        grounded_findings.append(finding_obj)
 
     if section_order:
         order_idx = {name: i for i, name in enumerate(section_order)}

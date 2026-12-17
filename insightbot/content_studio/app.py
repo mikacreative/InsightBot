@@ -349,14 +349,18 @@ def create_app(
         xhs_column: str = "",
         claim_status: str = "",
         q: str = "",
+        include_strategy: bool = False,
     ) -> dict[str, Any]:
-        _, tenant = _require_tenant_access(request, tenant_id)
+        user, tenant = _require_tenant_access(request, tenant_id)
         return load_seeds(
             tenant,
             pillar=pillar,
             xhs_column=xhs_column,
             claim_status=claim_status,
             q=q,
+            include_strategy=include_strategy,
+            claimed_by_user=user.username,
+            claimed_by_display=user.display_name,
         )
 
     @app.post("/studio/{tenant_id}/api/seeds/{seed_id}/claim")

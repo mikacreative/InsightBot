@@ -170,6 +170,7 @@ class Finding:
     xhs_column: str = ""
     horizon: str = ""
     content_seed: ContentSeed | None = None
+    seed_eligibility: str = ""  # publishable_seed | strategy_only | ""
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -208,6 +209,7 @@ class Finding:
             xhs_column=str(raw.get("xhs_column") or ""),
             horizon=str(raw.get("horizon") or ""),
             content_seed=ContentSeed.from_dict(raw.get("content_seed")),
+            seed_eligibility=str(raw.get("seed_eligibility") or "").strip(),
         )
 
 
@@ -235,6 +237,7 @@ class BriefPackage:
     edition: str = ""
     edition_title: str = ""
     archive_url: str = ""
+    studio_url: str = ""
 
     def fact_map(self) -> dict[str, TextFact]:
         return {f.fact_id: f for f in self.text_facts}
@@ -263,6 +266,7 @@ class BriefPackage:
             "edition": self.edition,
             "edition_title": self.edition_title,
             "archive_url": self.archive_url,
+            "studio_url": self.studio_url,
         }
 
     @classmethod
@@ -318,6 +322,7 @@ class BriefPackage:
             edition=str(raw.get("edition") or ""),
             edition_title=str(raw.get("edition_title") or ""),
             archive_url=str(raw.get("archive_url") or ""),
+            studio_url=str(raw.get("studio_url") or ""),
         )
 
 
@@ -705,7 +710,7 @@ def resolve_edition_profile(
 
     # 3. Delivery overrides (subject_prefix, window_label, cc, etc.)
     delivery_cfg = eff.setdefault("delivery", {})
-    for key in ("subject_prefix", "window_label", "publish_readonly_web", "publish_archive", "recipient", "cc"):
+    for key in ("subject_prefix", "window_label", "publish_readonly_web", "publish_archive", "studio_url", "recipient", "cc"):
         if key in ed_cfg and ed_cfg[key] is not None:
             delivery_cfg[key] = ed_cfg[key]
     if isinstance(ed_cfg.get("delivery"), dict):

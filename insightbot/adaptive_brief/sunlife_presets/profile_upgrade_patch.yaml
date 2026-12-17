@@ -34,10 +34,11 @@ procedural_patch:
     enable_horizon: true
     enable_content_seed: true
 
-# 3. 归档页与认领回邮闭环开关
+# 3. 归档页、内容工作台入口与认领回邮闭环开关
 delivery_patch:
   publish_archive: true
   claim_poll_enabled: true
+  studio_url: "https://mika.wang/sunlife-studio/"
 
 # 4. 新增本地零/低成本连接器配置（注册于 LOCAL_ONLY_CONNECTORS，不走 social-fetch-mcp）
 connectors_patch:

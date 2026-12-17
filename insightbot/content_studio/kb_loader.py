@@ -248,6 +248,33 @@ def build_workflow_kb_context(
 # ---------------- Seeds Loading & Atomic In-UI Claim ----------------
 
 
+# Defensive fallback pattern for hiding competitor / agency-meta / tax-rumor seeds from Studio default feed
+STRATEGY_ONLY_SEED_RE = re.compile(
+    r"(?:友邦|保诚|富卫|宏利|安盛|万通|周大福|"
+    r"(?<![A-Za-z])(?:AIA|Prudential|FWD|Manulife|AXA)(?![A-Za-z])|"
+    r"笔记日均|内容为什么好做|投流|起号|小红书运营|内容运营方法|征税传闻|查税传闻)",
+    re.I,
+)
+
+
+def is_strategy_only_seed(seed: dict[str, Any]) -> bool:
+    """Return True if a seed is strategy/competitor reference only and not a publishable XHS topic."""
+    elig = str(seed.get("seed_eligibility") or "").strip().lower()
+    if elig == "strategy_only":
+        return True
+    if str(seed.get("pillar") or "").strip() == "竞品与监管":
+        return True
+    seed_sub = seed.get("content_seed") if isinstance(seed.get("content_seed"), dict) else {}
+    probe = " ".join(
+        [
+            str(seed.get("headline") or ""),
+            str(seed.get("source_subject") or ""),
+            str(seed_sub.get("xhs_angle_title") or ""),
+        ]
+    )
+    return bool(STRATEGY_ONLY_SEED_RE.search(probe))
+
+
 def load_seeds(
     tenant: TenantConfig,
     *,
@@ -255,8 +282,11 @@ def load_seeds(
     xhs_column: str = "",
     claim_status: str = "",
     q: str = "",
+    include_strategy: bool = False,
+    claimed_by_user: str = "",
+    claimed_by_display: str = "",
 ) -> dict[str, Any]:
-    """Load seeds_latest.json with optional filtering and graceful empty fallback."""
+    """Load seeds_latest.json with publishable-seed filtering, mine filter, and graceful empty fallback."""
     path = tenant.seeds_path
     if not path.is_file():
         return {
@@ -266,6 +296,8 @@ def load_seeds(
             "archive_url": "",
             "available": False,
             "total": 0,
+            "raw_total": 0,
+            "strategy_hidden_count": 0,
             "seeds": [],
         }
     try:
@@ -278,6 +310,8 @@ def load_seeds(
             "archive_url": "",
             "available": False,
             "total": 0,
+            "raw_total": 0,
+            "strategy_hidden_count": 0,
             "seeds": [],
         }
 
@@ -289,19 +323,40 @@ def load_seeds(
     c_filter = xhs_column.strip()
     cs_filter = claim_status.strip().lower()
     q_filter = q.strip().lower()
+    my_identities = {x.strip().lower() for x in (claimed_by_user, claimed_by_display) if x and x.strip()}
 
-    filtered: list[dict[str, Any]] = []
+    eligible_pool: list[dict[str, Any]] = []
+    strategy_hidden_count = 0
     for s in seeds_all:
         if not isinstance(s, dict):
             continue
+        if not include_strategy and is_strategy_only_seed(s):
+            strategy_hidden_count += 1
+            continue
+        eligible_pool.append(s)
+
+    filtered: list[dict[str, Any]] = []
+    for s in eligible_pool:
         if p_filter and str(s.get("pillar") or "").strip() != p_filter:
             continue
         if c_filter and str(s.get("xhs_column") or "").strip() != c_filter:
             continue
         claim_obj = s.get("claim") if isinstance(s.get("claim"), dict) else {}
         status_val = str(claim_obj.get("status") or "unclaimed").strip().lower()
-        if cs_filter in ("claimed", "unclaimed") and status_val != cs_filter:
+        if cs_filter == "claimed" and status_val != "claimed":
             continue
+        if cs_filter == "unclaimed" and status_val == "claimed":
+            continue
+        if cs_filter == "mine":
+            if status_val != "claimed" or not my_identities:
+                continue
+            claimer_vals = {
+                str(claim_obj.get("claimed_by") or "").strip().lower(),
+                str(claim_obj.get("claimed_by_user") or "").strip().lower(),
+            }
+            claimer_vals.discard("")
+            if not (claimer_vals & my_identities):
+                continue
         if q_filter:
             seed_sub = s.get("content_seed") if isinstance(s.get("content_seed"), dict) else {}
             haystack = " ".join(
@@ -326,7 +381,9 @@ def load_seeds(
         "generated_at": ts,
         "archive_url": str(raw.get("archive_url") or ""),
         "available": True,
-        "total": len(seeds_all),
+        "total": len(eligible_pool),
+        "raw_total": len(seeds_all),
+        "strategy_hidden_count": strategy_hidden_count,
         "filtered_total": len(filtered),
         "seeds": filtered,
     }

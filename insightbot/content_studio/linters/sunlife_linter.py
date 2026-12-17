@@ -159,6 +159,11 @@ _RE_L17_COLLECT = re.compile(r"(?:永明(?:收集|采集)|永明调研了.{0,10}
 _RE_L17_SOLE_REPORT = re.compile(r"永明(?:调研|发布|推出).{0,10}(?:报告|白皮书|数据)")
 _RE_L17_PARTNER_ATTR = re.compile(r"(?:联合|携手|合作|共同|调研机构|研究机构|由.{1,12}调研)")
 
+_RE_L18_COMPETITOR = re.compile(
+    r"(?:友邦|保诚|富卫|宏利|安盛|(?<![A-Za-z])(?:AIA|Prudential|FWD|Manulife|AXA)(?![A-Za-z]))",
+    re.I,
+)
+
 
 @dataclass(frozen=True)
 class LintFinding:
@@ -212,7 +217,7 @@ class LintReport:
             f"- 命中统计：RED `{self.summary['red_count']}` 项 · YELLOW `{self.summary['yellow_count']}` 项（耗时 `{self.elapsed_ms:.2f}ms`）",
         ]
         if not self.findings:
-            lines.append("- 未触发 L01–L17 确定性红黄线。")
+            lines.append("- 未触发 L01–L18 确定性红黄线。")
             return "\n".join(lines)
         lines.append("")
         lines.append("| 严重度 | 规则 | 命中片段 | 风险说明 | 建议改法 |")
@@ -709,6 +714,18 @@ def lint_sunlife(
                 "提及第三方联合报告但未明确标注合作/调研执行方归属。",
                 "补充「联合 XX 机构发布」并区分发布方、调研执行方与品牌案例。",
             )
+
+    # ---------------- L18: Competitor Brand Mention (RED) ----------------
+    for m in _RE_L18_COMPETITOR.finditer(body):
+        add(
+            "L18_COMPETITOR_MENTION",
+            "RED",
+            m.group(0),
+            m.start(),
+            m.end(),
+            "小红书对外切口与成稿严禁点名提及或比较同业竞品品牌。",
+            "删除同业品牌名称，改从高净值客户自身决策痛点与永明长期规划框架切入。",
+        )
 
     red_count = sum(1 for f in findings if f.severity == "RED")
     yellow_count = sum(1 for f in findings if f.severity == "YELLOW")

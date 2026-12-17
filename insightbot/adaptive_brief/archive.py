@@ -17,6 +17,7 @@ from typing import Any
 
 from . import delivery as brief_delivery
 from .models import BriefPackage, load_memory, load_profile, now_cst_iso
+from .synthesizer import classify_seed_eligibility
 
 SCHEMA_VERSION = "1.0"
 LATEST_SEEDS_LIMIT = 40
@@ -129,15 +130,15 @@ def build_seed_records(
                     "note": str(raw_claim.get("note") or ""),
                 }
 
-            seed_obj = (
-                finding.content_seed.to_dict()
-                if finding.content_seed is not None
-                else {
+            eligibility = classify_seed_eligibility(finding, declared=finding.seed_eligibility)
+            if eligibility == "strategy_only" or finding.content_seed is None:
+                seed_obj = {
                     "xhs_angle_title": "",
                     "expansion_lines": [],
                     "compliance_pitfall": "",
                 }
-            )
+            else:
+                seed_obj = finding.content_seed.to_dict()
 
             records.append(
                 {
@@ -150,6 +151,7 @@ def build_seed_records(
                     "section": finding.section,
                     "pillar": finding.pillar,
                     "xhs_column": finding.xhs_column,
+                    "seed_eligibility": eligibility,
                     "claim_type": finding.claim_type,
                     "source_subject": finding.source_subject,
                     "headline": finding.headline,
@@ -208,6 +210,7 @@ def render_archive_html(
                 "section": s.get("section") or "",
                 "pillar": s.get("pillar") or "",
                 "xhs_column": s.get("xhs_column") or "",
+                "seed_eligibility": s.get("seed_eligibility") or classify_seed_eligibility(s),
                 "source_subject": s.get("source_subject") or "",
                 "headline": s.get("headline") or "",
                 "what_happened": s.get("what_happened") or [],
@@ -259,6 +262,8 @@ select,input[type=search]{{width:100%;padding:8px 10px;border:1px solid #cbd5e1;
 .pill-ed{{background:#eff6ff;color:#1d4ed8}}
 .pill-claimed{{background:#dcfce7;color:#15803d}}
 .pill-open{{background:#f1f5f9;color:#64748b}}
+.pill-publishable{{background:#ecfdf5;color:#047857}}
+.pill-strategy{{background:#f1f5f9;color:#475569;border:1px solid #cbd5e1}}
 .card h2{{margin:4px 0 8px;font-size:17px;color:#0f172a;line-height:1.4}}
 .card h2 a{{color:inherit;text-decoration:none}}
 .card h2 a:hover{{color:var(--brand);text-decoration:underline}}
@@ -282,6 +287,10 @@ footer{{text-align:center;font-size:12px;color:var(--muted);margin-top:26px}}
   </header>
 
   <section class="filters" aria-label="归档筛选器">
+    <select id="fEligibility" onchange="render()">
+      <option value="publishable_seed">仅看可发选题</option>
+      <option value="">含策略参考</option>
+    </select>
     <select id="fPillar" onchange="render()">{_opts(pillars, "全部支柱")}</select>
     <select id="fColumn" onchange="render()">{_opts(columns, "全部小红书栏目")}</select>
     <select id="fMonth" onchange="render()">{_opts(months, "全部月份")}</select>
@@ -305,6 +314,7 @@ function esc(s) {{
   return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 }}
 function render() {{
+  const elig = document.getElementById('fEligibility').value;
   const pillar = document.getElementById('fPillar').value;
   const col = document.getElementById('fColumn').value;
   const month = document.getElementById('fMonth').value;
@@ -313,6 +323,8 @@ function render() {{
   const q = (document.getElementById('fQuery').value || '').trim().toLowerCase();
 
   const list = SEEDS.filter(s => {{
+    const sElig = s.seed_eligibility === 'strategy_only' ? 'strategy_only' : 'publishable_seed';
+    if (elig && sElig !== elig) return false;
     if (pillar && s.pillar !== pillar) return false;
     if (col && s.xhs_column !== col) return false;
     if (month && s.month !== month) return false;
@@ -338,24 +350,29 @@ function render() {{
     return;
   }}
   box.innerHTML = list.map(s => {{
+    const isStrategy = s.seed_eligibility === 'strategy_only';
+    const eligPill = isStrategy
+      ? "<span class='pill pill-strategy'>策略参考</span>"
+      : "<span class='pill pill-publishable'>可发选题</span>";
     const isClaimed = s.claim && s.claim.status === 'claimed';
     const claimPill = isClaimed
       ? "<span class='pill pill-claimed'>已认领 · " + esc(s.claim.claimed_by || '团队成员') + (s.claim.note ? '（' + esc(s.claim.note) + '）' : '') + "</span>"
       : "<span class='pill pill-open'>未认领</span>";
     const pills = [
       "<span class='pill'>" + esc(s.date) + "</span>",
+      eligPill,
       s.edition_title ? "<span class='pill pill-ed'>" + esc(s.edition_title) + "</span>" : "",
       s.pillar ? "<span class='pill pill-pillar'>" + esc(s.pillar) + "</span>" : "",
       s.xhs_column ? "<span class='pill pill-col'>" + esc(s.xhs_column) + "</span>" : "",
-      claimPill
+      isStrategy ? "" : claimPill
     ].filter(Boolean).join('');
     const titleHtml = s.evidence_url
       ? "<a href='" + esc(s.evidence_url) + "' target='_blank' rel='noopener noreferrer'>" + esc(s.headline) + "</a>"
       : esc(s.headline);
     const bullets = (s.what_happened || []).map(b => "<li>" + esc(b) + "</li>").join('');
-    const seedTitle = s.content_seed && s.content_seed.xhs_angle_title;
-    const seedLines = (s.content_seed && s.content_seed.expansion_lines) || [];
-    const pitfall = s.content_seed && s.content_seed.compliance_pitfall;
+    const seedTitle = !isStrategy && s.content_seed && s.content_seed.xhs_angle_title;
+    const seedLines = (!isStrategy && s.content_seed && s.content_seed.expansion_lines) || [];
+    const pitfall = !isStrategy && s.content_seed && s.content_seed.compliance_pitfall;
     const seedBox = seedTitle
       ? "<div class='seed'><strong>小红书切口：</strong>" + esc(seedTitle)
         + (seedLines.length ? "<div>" + seedLines.map(x => "· " + esc(x)).join("<br>") + "</div>" : "")
