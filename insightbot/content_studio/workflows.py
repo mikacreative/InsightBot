@@ -1,0 +1,542 @@
+"""4 Fixed Structured Editorial Workflows (/angle, /draft, /qc, /interview) for Content Studio."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import json
+import re
+import time
+from typing import Any, Callable, Literal
+import urllib.error
+import urllib.request
+
+from insightbot.adaptive_brief._llm import (
+    CHAT_ENDPOINT,
+    LLMError,
+    RETRYABLE_HTTP,
+    _load_api_key,
+)
+
+from .kb_loader import build_workflow_kb_context
+from .linters import LintReport, get_linter
+from .tenants import TenantConfig
+
+WorkflowName = Literal["angle", "draft", "qc", "interview"]
+LLMCaller = Callable[..., tuple[str, dict[str, Any]]]
+
+
+@dataclass
+class WorkflowResult:
+    workflow: WorkflowName
+    markdown: str
+    lint: LintReport
+    final_verdict: Literal["RED", "YELLOW", "GREEN"]
+    model: str
+    elapsed_s: float
+    rewrite_attempted: bool = False
+    initial_lint_verdict: str = ""
+    kb_warning: str = ""
+    loaded_kb_files: list[str] = field(default_factory=list)
+    kb_est_tokens: int = 0
+    meta: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "workflow": self.workflow,
+            "markdown": self.markdown,
+            "lint": self.lint.to_dict(),
+            "final_verdict": self.final_verdict,
+            "model": self.model,
+            "elapsed_s": self.elapsed_s,
+            "rewrite_attempted": self.rewrite_attempted,
+            "initial_lint_verdict": self.initial_lint_verdict,
+            "kb_warning": self.kb_warning,
+            "loaded_kb_files": list(self.loaded_kb_files),
+            "kb_est_tokens": self.kb_est_tokens,
+        }
+
+
+def call_dmx_markdown(
+    instructions: str,
+    prompt: str,
+    *,
+    model: str = "deepseek-v4.1-flash-1017",
+    max_output_tokens: int = 6144,
+    temperature: float = 0.35,
+    timeout: int = 160,
+    retries: int = 3,
+) -> tuple[str, dict[str, Any]]:
+    """Call DMXAPI OpenAI-compatible chat completions endpoint returning Markdown text."""
+    api_key = _load_api_key()
+    body: dict[str, Any] = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": instructions},
+            {"role": "user", "content": prompt},
+        ],
+        "max_tokens": int(max_output_tokens),
+        "temperature": temperature,
+    }
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+        "User-Agent": "InsightBot-ContentStudio/0.1",
+    }
+
+    started = time.monotonic()
+    last_err: Exception | None = None
+    for attempt in range(1, retries + 1):
+        payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(CHAT_ENDPOINT, data=payload, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            choices = data.get("choices") or []
+            if not choices:
+                raise LLMError("DMXAPI returned empty choices")
+            content = ((choices[0].get("message") or {}).get("content") or "").strip()
+            if not content:
+                raise LLMError("DMXAPI returned empty content")
+            usage = data.get("usage") or {}
+            meta = {
+                "model": data.get("model") or model,
+                "elapsed_s": round(time.monotonic() - started, 2),
+                "prompt_tokens": usage.get("prompt_tokens"),
+                "completion_tokens": usage.get("completion_tokens"),
+            }
+            return content, meta
+        except urllib.error.HTTPError as err:
+            detail = err.read().decode("utf-8", errors="replace")[:320]
+            last_err = LLMError(f"DMXAPI HTTP {err.code}: {detail}")
+            if err.code not in RETRYABLE_HTTP or attempt == retries:
+                raise last_err from None
+        except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, LLMError) as err:
+            last_err = err if isinstance(err, LLMError) else LLMError(f"{type(err).__name__}: {err}")
+            if attempt == retries:
+                raise last_err from None
+        time.sleep(min(2**attempt, 10))
+    raise last_err or LLMError("DMXAPI call failed")
+
+
+def _build_shared_system_prompt(tenant: TenantConfig, kb_context: str) -> str:
+    cols = " | ".join(tenant.columns) if tenant.columns else "未限定"
+    pillars = " | ".join(tenant.pillars) if tenant.pillars else "未限定"
+    persona = tenant.persona_name or "清透的百年内行"
+    positioning = tenant.publication_positioning or "一本家庭财富刊物"
+
+    preamble = f"""你是 **{tenant.display_name}** 的小红书内容副主编。
+
+### 账号定位与品牌人设（全局硬约束）
+- 账号定位：**「{positioning}」**（严禁使用已停用旧词如“会客厅/旗舰店/时间博物馆/家有明方/岁月有铭记”）。
+- 品牌人设：**「{persona}」**——理性乐观、平视交流、反焦虑、反催泪、反廉价网络梗、反保险说明书腔。
+- 官方支柱：`{pillars}`
+- 官方五栏目（严格 5 选 1）：`{cols}`
+
+### 双重底线检验（所有输出必须同时通过）
+1. **「去永明化检验」**：把文中“永明”遮掉换成任意友商，核心观点或支撑证据是否仍然成立？若依然成立则判不及格，必须绑定可核实的品牌积淀、硬核机制或专业视角（Claim + Hard Proof）。
+2. **「内行检验」**：Plain Language 不等于降智浅薄——保留底层机制、结构性取舍与反常识判断，点到即止；既拒绝“公关空话”，也拒绝只剩免责声明的“防御性合规机器人”口吻。
+
+### 零编造与内部保密硬规则
+- **零编造（Zero-Fabrication）**：所有品牌事实、年份、评级、AUM、调研数据必须严格来自下方知识库或用户本次输入；知识库未覆盖且用户未提供的新数字、案例或出处，一律显式标注 **`[待核]`**，严禁编造。
+- **集团与香港历史严格区分**：永明金融集团 1865 年创立于加拿大（逾 160 年）；香港永明 1892 年扎根香港（逾 130 年，2027 年 2 月 22 日为入港 135 周年，此前严禁写“逾 135 年”）。
+- **严禁泄露内部审稿记录**：知识库中如含内部历史审稿校准参考（`review-evidence`），仅供校准判断尺度，**严禁在任何输出中引用内部同事、客户对接人或具体 KOL 姓名、邮件日期或本地路径**。
+- 输出使用简洁、可直接落地的中文 Markdown，不夹杂多余寒暄或过程自述。
+"""
+    if kb_context:
+        return f"{preamble}\n\n---\n\n### 品牌与合规知识库上下文\n\n{kb_context}"
+    return preamble
+
+
+def _draft_content_type_instructions(content_type: str, pages: int) -> str:
+    ct = (content_type or "刊物图文").strip()
+    if ct == "活动首发直击":
+        return """### 载体模板要求：`活动首发直击`
+1. **元信息卡**：所属栏目 · 支柱 · 目标读者 · 现场配图/视觉建议（遵循 White `#FFFFFF` + Warm Cream `#FFFBF0` + Sunlife Blue `#003946`，China-HK Logo 角落位，禁大黄块/孤立黄圆点）。
+2. **3 个备选标题**（均 ≤20 汉字，标出 `【推荐】`）。
+3. **首发导语（硬规则）**：第一段**必须**写清何时、何地、谁主办、受邀嘉宾身份及核心发布内容；**严禁以“某嘉宾出席”作为首句主新闻**（可用一句金句作钩子，但紧接第二句必须澄清品牌主办与嘉宾受邀身份，严格区分主持与圆桌嘉宾）。
+4. **配图/卡片结构（P1–P{pages}）**：每页写清画面内容/景别、眉标、主标与克制上屏文案。
+5. **小红书正文（300–600 字）**：品牌主视角展开现场洞察，零说教、零硬广推销。
+6. **话题标签（4–6 枚）** + **合规与口径脚注** + **1–2 句顾问私域微信转发破冰话术**。""".format(
+            pages=pages
+        )
+    if ct == "快剪脚本+配文":
+        return """### 载体模板要求：`快剪脚本+配文`
+1. **元信息卡**：所属栏目 · 支柱 · 目标时长（30–60 秒）· 视觉与音乐节奏方向。
+2. **3 个备选标题**（均 ≤20 汉字，标出 `【推荐】`）。
+3. **可剪辑分段脚本表**（Markdown 表格）：列包含 `段落/时长 | 视觉画面与景别 | 屏幕花字/字幕 | 候选同期声 SOT（须标 [随现场素材调整]） | 音乐/转场`。
+4. **简短不重复的配文（Caption，≤180 字）**：仅用 1 个核心问题或反差钩子把读者引入视频，**严禁把活动全貌或脚本逐句复述一遍**。
+5. **话题标签（4–6 枚）** + **合规与口径脚注** + **1–2 句顾问私域微信转发破冰话术**。"""
+    if ct == "报告解读":
+        return """### 载体模板要求：`报告解读`
+1. **元信息卡**：所属栏目 · 支柱 · 目标读者 · 数据图谱视觉建议（明亮杂志图谱，White `#FFFFFF` + Warm Cream `#FFFBF0` + Sunlife Blue `#003946`）。
+2. **3 个备选标题**（均 ≤20 汉字，标出 `【推荐】`）。
+3. **立题开篇（硬规则）**：开篇必须先立**「为什么这个问题/维度本身成立」**（例如为什么单一指标/传统视角不够看），再呈现核心数据与分析框架。
+4. **归属清晰（硬规则）**：明确区分报告发布方、第三方调研执行方与品牌案例，**严禁暗示永明直接收集用户隐私数据**；若涉及永明亚洲调研（52%/59%/77%）须在正文与图卡双处注明「覆盖亚洲六地，不含中国内地」及子组分母。
+5. **逐页 3:4 图卡上屏文案（P1–P{pages}）** + **小红书正文（300–600 字）** + **话题标签（4–6 枚）** + **合规与口径脚注** + **1–2 句顾问私域微信转发破冰话术**。""".format(
+            pages=pages
+        )
+    return f"""### 载体模板要求：`刊物图文`（默认标准）
+1. **元信息卡**：所属栏目 · 支柱 · 目标读者 · 视觉形态建议（明亮杂志图谱 / 电影海报情境 / 纪实矩阵，严格遵循 Crisp White `#FFFFFF` + Warm Cream `#FFFBF0` + Deep Sunlife Teal `#003946` + 克制金线 `#EAB308`，禁文件夹样式、大黄块、孤立黄圆点及旧标混拼）。
+2. **3 个备选标题**（均 ≤20 汉字，明确标出 `【推荐】`）。
+3. **逐页 3:4 图卡上屏文案（P1–P{pages}）**：每页含 `视觉画面构想` + `顶部眉标` + `主标` + `精简上屏文案`（单页留白克制，懂底层、点到即止；P1 封面标明 China-HK Logo 角落位，3:4 无水印）。
+4. **小红书完整正文（Caption）**：300–600 字，前两行直接抛真问题，零说教、零推销话术，结尾留克制互动问句。
+5. **话题标签**：4–6 枚（含官方栏目词 + `#SunLife永明` + 场景词）。
+6. **合规与口径脚注**：可直接置顶首评/文末复用（明确出处、不含内地/子组分母、分红非保证、不构成产品推荐）。
+7. **顾问私域转发破冰话术**：1–2 句克制、非推销的微信转发语。"""
+
+
+def _detect_llm_qc_verdict(markdown: str) -> Literal["RED", "YELLOW", "GREEN"]:
+    head = (markdown or "")[:600]
+    if re.search(r"(?:🔴|\bRED\b|拦截，不可送审|阻断项)", head):
+        return "RED"
+    if re.search(r"(?:🟡|\bYELLOW\b|修订后可送审|修改后送审|待确认)", head):
+        return "YELLOW"
+    if re.search(r"(?:🟢|\bGREEN\b|可送审)", head):
+        return "GREEN"
+    return "YELLOW"
+
+
+class WorkflowEngine:
+    """Orchestrates the 4 structured editorial workflows with deterministic linter enforcement."""
+
+    def __init__(self, llm_caller: LLMCaller | None = None) -> None:
+        self._llm: LLMCaller = llm_caller or call_dmx_markdown
+
+    def run_angle(
+        self,
+        tenant: TenantConfig,
+        *,
+        source_text: str,
+        target_pillar: str = "",
+        target_column: str = "",
+    ) -> WorkflowResult:
+        if not source_text or not source_text.strip():
+            raise ValueError("source_text 不能为空")
+        started = time.monotonic()
+        kb = build_workflow_kb_context(tenant, "angle")
+        system_prompt = _build_shared_system_prompt(tenant, kb["context_text"])
+
+        user_prompt = f"""请执行 **`/angle`（硬料转译器）** 工作流，将下方素材转译为可直接拍板的小红书选题切口。
+
+### 输入素材
+- 目标支柱偏好：{target_pillar or '由你根据素材判断'}
+- 目标栏目偏好：{target_column or '由你严格在官方 5 栏目中选择'}
+
+```text
+{source_text.strip()}
+```
+
+### 必选输出结构（Markdown）
+1. **核心硬料提炼**：1–2 句提炼底层事实或反常识机制，并标注出处（素材未给出的数字严禁编造，标 `[待核]`）。
+2. **3 个小红书切口方案**（按推荐度 1→3 排序），每个方案必须包含：
+   - **所属栏目**：严格 5 选 1（`{' | '.join(tenant.columns)}`）
+   - **3 个备选标题**：每条严格 **≤20 汉字**
+   - **35–55 岁高净值真实心理卡点**：1–2 句（禁大众中产焦虑腔）
+   - **「去永明化检验」通过理由**：明确写出 `Claim + Hard Proof`
+   - **6 页图卡骨架**：P1 封面大字 + P2–P5 每页 1 句结构逻辑 + P6 尾卡收口
+   - **合规与口径红线提示**：1–2 条该切口必守底线（如分红非保证 / 不含内地 / 不推产品）
+3. **历史撞题核查**：对照知识库中的《历史已发小红书笔记摘要》，列出最相近的 0–2 篇历史已发帖标题与日期，并说明本次切口如何形成差异化。"""
+
+        md, meta = self._llm(
+            system_prompt,
+            user_prompt,
+            model=tenant.default_model,
+            max_output_tokens=5120,
+        )
+        linter = get_linter(tenant.linter_name)
+        lint_report = linter(
+            md,
+            source_text=source_text,
+            verified_kb_text=kb["verified_facts_text"],
+        )
+        return WorkflowResult(
+            workflow="angle",
+            markdown=md,
+            lint=lint_report,
+            final_verdict=lint_report.verdict,
+            model=str(meta.get("model") or tenant.default_model),
+            elapsed_s=round(time.monotonic() - started, 2),
+            kb_warning=kb["warning"],
+            loaded_kb_files=kb["loaded_files"],
+            kb_est_tokens=kb["est_tokens"],
+            meta=meta,
+        )
+
+    def run_draft(
+        self,
+        tenant: TenantConfig,
+        *,
+        brief_text: str,
+        column: str = "",
+        content_type: str = "刊物图文",
+        pages: int = 6,
+        pillar: str = "",
+    ) -> WorkflowResult:
+        if not brief_text or not brief_text.strip():
+            raise ValueError("brief_text 不能为空")
+        started = time.monotonic()
+        chosen_col = column.strip() or (tenant.columns[0] if tenant.columns else "")
+        chosen_type = content_type.strip() or "刊物图文"
+        page_count = max(4, min(10, int(pages or 6)))
+
+        kb = build_workflow_kb_context(tenant, "draft", column=chosen_col)
+        system_prompt = _build_shared_system_prompt(tenant, kb["context_text"])
+        template_spec = _draft_content_type_instructions(chosen_type, page_count)
+
+        user_prompt = f"""请执行 **`/draft`（刊物初稿生成器）** 工作流，基于下方切口/需求产出可直接进入审稿的成稿。
+
+### 本次任务参数
+- 指定栏目：`{chosen_col}`
+- 载体形态：`{chosen_type}`
+- 支柱偏好：{pillar or '按内容自动对齐'}
+- 目标图卡页数：{page_count} 页（3:4）
+
+### 输入切口 / Brief
+```text
+{brief_text.strip()}
+```
+
+{template_spec}
+
+### 写作铁律
+- 严禁触发绝对化用语（第一/最大/最好/稳赚/零风险/保证收益）、旧定位词、谷爱凌权益、1892加拿大错误、集团/香港年份混淆或虚构第一人称顾问故事。
+- 如提及分红/红利/实现率，必须写明「非保证」；如引用永明亚洲调研（52%/59%/77%），必须写明「不含中国内地」与子组分母。
+- 知识库和 Brief 均未出现的数字一律标注 `[待核]`。"""
+
+        md, meta = self._llm(
+            system_prompt,
+            user_prompt,
+            model=tenant.default_model,
+            max_output_tokens=6144,
+        )
+
+        linter = get_linter(tenant.linter_name)
+        initial_lint = linter(
+            md,
+            source_text=brief_text,
+            verified_kb_text=kb["verified_facts_text"],
+        )
+
+        rewrite_attempted = False
+        final_md = md
+        final_lint = initial_lint
+
+        # Deterministic post-generation guard: 1 automatic rewrite pass if ANY RED rule triggers
+        if initial_lint.verdict == "RED":
+            rewrite_attempted = True
+            red_items = "\n".join(
+                f"- [{f.rule_id}] 命中 `{f.matched}`：{f.message} → 改法：{f.fix_hint}"
+                for f in initial_lint.findings
+                if f.severity == "RED"
+            )
+            rewrite_prompt = f"""你刚才生成的初稿触发了以下 **确定性合规 RED 阻断项**，请执行最小改动合规重写，**彻底消除所有 RED 问题**，同时完整保留原有栏目结构、视觉规格与「清透的百年内行」语感：
+
+### 必须修复的 RED 阻断项
+{red_items}
+
+### 原初稿
+{md}
+
+请直接输出修正后的完整成稿（不要解释修改过程）。"""
+
+            rewritten_md, meta2 = self._llm(
+                system_prompt,
+                rewrite_prompt,
+                model=tenant.default_model,
+                max_output_tokens=6144,
+            )
+            if rewritten_md.strip():
+                final_md = rewritten_md.strip()
+                meta = {**meta, "rewrite_elapsed_s": meta2.get("elapsed_s")}
+                final_lint = linter(
+                    final_md,
+                    source_text=brief_text,
+                    verified_kb_text=kb["verified_facts_text"],
+                )
+
+        return WorkflowResult(
+            workflow="draft",
+            markdown=final_md,
+            lint=final_lint,
+            final_verdict=final_lint.verdict,
+            model=str(meta.get("model") or tenant.default_model),
+            elapsed_s=round(time.monotonic() - started, 2),
+            rewrite_attempted=rewrite_attempted,
+            initial_lint_verdict=initial_lint.verdict,
+            kb_warning=kb["warning"],
+            loaded_kb_files=kb["loaded_files"],
+            kb_est_tokens=kb["est_tokens"],
+            meta=meta,
+        )
+
+    def run_qc(
+        self,
+        tenant: TenantConfig,
+        *,
+        draft_text: str,
+        review_gate: str = "成品送审",
+        content_type: str = "刊物图文",
+        source_context: str = "",
+    ) -> WorkflowResult:
+        if not draft_text or not draft_text.strip():
+            raise ValueError("draft_text 不能为空")
+        started = time.monotonic()
+        gate = review_gate.strip() or "成品送审"
+        ct = content_type.strip() or "刊物图文"
+
+        kb = build_workflow_kb_context(tenant, "qc")
+        linter = get_linter(tenant.linter_name)
+
+        # Stage 1: Deterministic 17-rule linter (LLM CANNOT downgrade RED!)
+        stage1_lint = linter(
+            draft_text,
+            source_text=source_context,
+            verified_kb_text=kb["verified_facts_text"],
+        )
+
+        system_prompt = _build_shared_system_prompt(tenant, kb["context_text"])
+        stage1_md = stage1_lint.to_markdown()
+        source_block = (
+            f"\n### 参考背景 / 上一版稿件（用于事实核对与改稿回归检查）\n```text\n{source_context.strip()}\n```\n"
+            if source_context.strip()
+            else ""
+        )
+
+        lock_instruction = (
+            "**强制锁定指令**：Stage 1 确定性规则引擎已命中 RED 阻断项，你的总评灯号**必须为 🔴 RED（修改后送审 · 阻断项）**，严禁降级为 YELLOW 或 GREEN！"
+            if stage1_lint.verdict == "RED"
+            else "请结合 Stage 1 结果与语义审核独立判断最终灯号（若存在隐蔽事实硬伤、角色错误、代言暗示或计划当已发生，同样须判 🔴 RED）。"
+        )
+
+        user_prompt = f"""请执行 **`/qc`（送审前品牌与合规预检）** 两阶段审核。
+
+### 审稿元信息
+- **审稿关口**：`{gate}`
+- **载体形态**：`{ct}`
+- **Stage 1 确定性规则引擎结果**：
+{stage1_md}
+
+{lock_instruction}
+
+### 待审稿件
+```text
+{draft_text.strip()}
+```
+{source_block}
+
+### 必选输出结构（严格对齐 `sunlife-social-content-qc` v0.2）
+1. **审稿头信息**：标明 `审稿关口` 与 `实际审阅素材范围`（如有缺失背景材料，写清缺哪份材料 / 哪方确认 / 须在哪一步前闭环）。
+2. **总评灯号**：
+   - 🔴 **RED（修改后送审 · 阻断项）** / 🟡 **YELLOW（修改后送审 / 待确认）** / 🟢 **GREEN（可送审）**
+3. **四维打分（各 0–25，总分 100）**：
+   - ① 去永明化检验（Claim + Hard Proof）
+   - ② 点到即止与语感（避友邦催泪 / 富卫烂梗 / 保险说明书腔）
+   - ③ 合规与事实口径
+   - ④ 35–55 岁高净值传播与私域转发抓手
+4. **四项专项语义核查**：
+   - 计划≠已发生 & 提纲≠原话（捕捉把未确认场景或谈资提纲写成现场原话的越界）
+   - 多稿防重 & 达人「换人检验」（如含多篇/多载体素材，检查重复铺垫与视角是否可互换）
+   - 可观察证据原则（**严禁**“不够 social / AI 味浓”等空泛评语，每条必须给出 `位置 + 可观察问题 + 依据 + 可直接替换写法`）
+   - 改稿回归检查（尤其在 `改稿复核` 关口，检查修订是否误删主语、限定词 `逾/近/约`、出处或免责声明）
+5. **逐条问题定位表**：`| 严重度 | 规则/维度 | 原文问题句 | 风险说明 | 可直接替换改法 |`
+6. **事实与 `[待核]` 清单**：逐一核对文中所有数字、年份、评级与调研分母，未在知识库命中者标 `[待核]`。
+7. **一键合规修订版**：当存在 RED 或 YELLOW 时，给出最小改动干净成稿。
+8. **固定尾注**（必须原样保留在末尾）：
+   `> 内部 QC 结论，正式品牌、合规与权利审批由相应负责人确认。`"""
+
+        md, meta = self._llm(
+            system_prompt,
+            user_prompt,
+            model=tenant.default_model,
+            max_output_tokens=6144,
+        )
+
+        # Deterministic RED lock: LLM output can NEVER downgrade a Stage-1 RED verdict!
+        llm_verdict = _detect_llm_qc_verdict(md)
+        if stage1_lint.verdict == "RED":
+            final_verdict: Literal["RED", "YELLOW", "GREEN"] = "RED"
+            if llm_verdict != "RED":
+                banner = (
+                    f"> 🔴 **确定性红线锁红**：Stage 1 规则引擎已命中 `{stage1_lint.summary['red_count']}` 项 RED 阻断项"
+                    f"（`{', '.join(f.rule_id for f in stage1_lint.findings if f.severity == 'RED')}`），"
+                    "总评强制锁定为 **RED（拦截，不可送审）**，不可由模型降级放行。\n\n"
+                )
+                md = banner + md
+        elif llm_verdict == "RED":
+            final_verdict = "RED"
+        elif stage1_lint.verdict == "YELLOW" or llm_verdict == "YELLOW":
+            final_verdict = "YELLOW"
+        else:
+            final_verdict = "GREEN"
+
+        return WorkflowResult(
+            workflow="qc",
+            markdown=md,
+            lint=stage1_lint,
+            final_verdict=final_verdict,
+            model=str(meta.get("model") or tenant.default_model),
+            elapsed_s=round(time.monotonic() - started, 2),
+            kb_warning=kb["warning"],
+            loaded_kb_files=kb["loaded_files"],
+            kb_est_tokens=kb["est_tokens"],
+            meta=meta,
+        )
+
+    def run_interview(
+        self,
+        tenant: TenantConfig,
+        *,
+        interviewee_role: str,
+        topic: str,
+        target_column: str = "",
+    ) -> WorkflowResult:
+        if not topic or not topic.strip():
+            raise ValueError("topic 不能为空")
+        started = time.monotonic()
+        role = interviewee_role.strip() or "精算师"
+        kb = build_workflow_kb_context(tenant, "interview")
+        system_prompt = _build_shared_system_prompt(tenant, kb["context_text"])
+
+        user_prompt = f"""请执行 **`/interview`（专家 / 精算 / FSP 借脑提纲）** 工作流，为 15–30 分钟内部/专家轻访谈设计高信息密度问题。
+
+### 访谈输入
+- 受访者角色：`{role}`
+- 访谈议题：`{topic.strip()}`
+- 目标栏目：{target_column or '由你从官方 5 栏目中推荐'}
+
+### 必选输出结构（Markdown）
+1. **访谈目标与预期产出**：
+   - 1 句说明这场 15–30 分钟采访要拿回的 1–2 篇小红书成稿方向。
+   - 明确给出 **「永明专业团队观察」匿名署名建议**（说明如何借此显著降低个人出镜与法务审批成本）。
+2. **5 个高质量反说明书访谈问题**（严禁“请介绍产品卖点/优势”类宣传册问法），每题必须包含以下 4 个字段：
+   - **提问原文 (`question`)**：可直接发给客户/受访者的自然口语问法（聚焦认知误区、反常识取舍、生活类比或真实反差瞬间）
+   - **设计意图 (`why_it_works`)**：这道题想挖出的反常识观点或可收藏框架
+   - **防官话追问 (`follow_up`)**：1 句温和但精准的追问，防止对方背诵宣传册
+   - **脱敏与合规边界 (`compliance_boundary`)**：采访与后续成稿时须提醒的避雷点（如理赔彻底匿名、不承诺时效、不比拼单年演示收益、分红非保证等）
+3. **给客户的会前约采微信模板**：严格 **≤120 字**，礼貌、省时、可直接复制发给客户对接人约采。"""
+
+        md, meta = self._llm(
+            system_prompt,
+            user_prompt,
+            model=tenant.default_model,
+            max_output_tokens=4096,
+        )
+        linter = get_linter(tenant.linter_name)
+        lint_report = linter(
+            md,
+            source_text=topic,
+            verified_kb_text=kb["verified_facts_text"],
+        )
+        return WorkflowResult(
+            workflow="interview",
+            markdown=md,
+            lint=lint_report,
+            final_verdict=lint_report.verdict,
+            model=str(meta.get("model") or tenant.default_model),
+            elapsed_s=round(time.monotonic() - started, 2),
+            kb_warning=kb["warning"],
+            loaded_kb_files=kb["loaded_files"],
+            kb_est_tokens=kb["est_tokens"],
+            meta=meta,
+        )

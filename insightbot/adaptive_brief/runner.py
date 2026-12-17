@@ -14,6 +14,7 @@ import urllib.parse
 import urllib.request
 from zoneinfo import ZoneInfo
 
+from . import archive as brief_archive
 from . import cli as brief_cli
 from . import connectors as brief_connectors
 from . import delivery as brief_delivery
@@ -401,19 +402,80 @@ def run_scheduled_project(
             lock_fd.close()
 
 
+def poll_claims_for_project(
+    project_id: str,
+    *,
+    state_root: Path | None = None,
+    lookback_days: int = 14,
+    publish_web: bool = True,
+    verify_public_url: bool = True,
+) -> dict[str, Any]:
+    """Zero-LLM IMAP poll for claim/unclaim replies; immediately regenerates seeds_latest.json & archive.html."""
+    pdir = brief_models.project_dir(project_id, root=state_root)
+    profile = brief_models.load_profile(pdir)
+    delivery_cfg = profile.get("delivery") or {}
+    poll_res = brief_delivery.poll_imap_replies(
+        pdir,
+        lookback_days=lookback_days,
+        claims_only=True,
+    )
+    claim_updates = [
+        r
+        for r in (poll_res.get("results") or [])
+        if isinstance(r, dict) and r.get("status") == "claim_updated"
+    ]
+    archive_res: dict[str, Any] | None = None
+    if claim_updates:
+        should_publish = bool(publish_web and delivery_cfg.get("publish_archive", False))
+        archive_res = brief_archive.rebuild_archive_and_exports(
+            pdir,
+            publish_web=should_publish,
+            verify_public_url=verify_public_url,
+        )
+    return {
+        "project_id": project_id,
+        "polled_at": _now_iso(),
+        "status": poll_res.get("status", "ok"),
+        "scanned": poll_res.get("scanned", 0),
+        "claims_updated": len(claim_updates),
+        "results": claim_updates,
+        "archive_refreshed": archive_res is not None,
+        "archive": archive_res,
+    }
+
+
+def _claim_poll_due(pdir: Path, cur: dt.datetime, interval_minutes: int) -> bool:
+    if interval_minutes <= 0:
+        return True
+    state = _read_json(pdir / "receipts" / "last_claim_poll.json")
+    raw_ts = str(state.get("polled_at") or "").strip()
+    if not raw_ts:
+        return True
+    try:
+        last_dt = dt.datetime.fromisoformat(raw_ts)
+        if last_dt.tzinfo is None:
+            last_dt = last_dt.replace(tzinfo=TZ)
+        elapsed_min = (cur - last_dt.astimezone(TZ)).total_seconds() / 60.0
+        return elapsed_min >= float(interval_minutes)
+    except Exception:
+        return True
+
+
 def dispatch_due_projects(
     state_root: Path | None = None,
     *,
     now: dt.datetime | None = None,
     catchup_minutes: int = 20,
+    claim_poll_interval_minutes: int = 15,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Scan all adaptive_brief projects and execute those due under their profile.yaml schedule (zero-sudo)."""
+    """Scan all adaptive_brief projects, run periodic zero-LLM claim polls, and execute due schedules."""
     cur = (now.astimezone(TZ) if now and now.tzinfo else (now.replace(tzinfo=TZ) if now else dt.datetime.now(TZ)))
     today_str = cur.date().isoformat()
     root = state_root or brief_models.DEFAULT_STATE_ROOT
     ran: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
+    claim_polls: list[dict[str, Any]] = []
 
     if not root.is_dir():
         return {
@@ -421,6 +483,7 @@ def dispatch_due_projects(
             "projects_scanned": 0,
             "ran": ran,
             "skipped": skipped,
+            "claim_polls": claim_polls,
         }
 
     for pdir in sorted(p for p in root.iterdir() if p.is_dir() and (p / "profile.yaml").is_file()):
@@ -430,6 +493,44 @@ def dispatch_due_projects(
         except Exception as exc:
             skipped.append({"project_id": pid, "reason": f"invalid_profile: {type(exc).__name__}: {exc}"})
             continue
+
+        # Lightweight periodic zero-LLM claim poll (every ~15 min, tracked via timestamp file)
+        delivery_cfg = profile.get("delivery") or {}
+        if not dry_run and (delivery_cfg.get("publish_archive") or delivery_cfg.get("claim_poll_enabled")):
+            if _claim_poll_due(pdir, cur, claim_poll_interval_minutes):
+                try:
+                    cp_res = poll_claims_for_project(
+                        pid,
+                        state_root=root,
+                        publish_web=bool(delivery_cfg.get("publish_archive", False)),
+                    )
+                    _write_json_600(
+                        pdir / "receipts" / "last_claim_poll.json",
+                        {
+                            "polled_at": cur.isoformat(timespec="seconds"),
+                            "status": cp_res.get("status"),
+                            "claims_updated": cp_res.get("claims_updated", 0),
+                            "archive_refreshed": cp_res.get("archive_refreshed", False),
+                        },
+                    )
+                    claim_polls.append(
+                        {
+                            "project_id": pid,
+                            "status": cp_res.get("status"),
+                            "claims_updated": cp_res.get("claims_updated", 0),
+                            "archive_refreshed": cp_res.get("archive_refreshed", False),
+                        }
+                    )
+                except Exception as exc:
+                    _write_json_600(
+                        pdir / "receipts" / "last_claim_poll.json",
+                        {
+                            "polled_at": cur.isoformat(timespec="seconds"),
+                            "status": "error",
+                            "error": f"{type(exc).__name__}: {exc}",
+                        },
+                    )
+                    claim_polls.append({"project_id": pid, "status": "error", "error": f"{type(exc).__name__}: {exc}"})
 
         prev = _read_json(pdir / "receipts" / "latest.json")
         if not dry_run and prev.get("date") == today_str and prev.get("status") == "verified":
@@ -463,4 +564,5 @@ def dispatch_due_projects(
         "projects_scanned": len(ran) + len(skipped),
         "ran": ran,
         "skipped": skipped,
+        "claim_polls": claim_polls,
     }

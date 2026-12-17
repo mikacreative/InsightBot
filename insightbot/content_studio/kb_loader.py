@@ -1,0 +1,538 @@
+"""Knowledge Base selective router, seeds_latest.json loader, atomic in-UI claim, and external brief zip exporter."""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+from typing import Any, Literal
+import zipfile
+from zoneinfo import ZoneInfo
+
+from .tenants import TenantConfig
+
+TZ = ZoneInfo("Asia/Shanghai")
+
+# Patterns that MUST NEVER appear inside the sanitized external writer brief pack (.zip)
+EXTERNAL_FORBIDDEN_NAMES_RE = re.compile(
+    r"(?:(?<![A-Za-z])(?:Annie|Tina|Tanya|Alice|Maggie|Roger|Joanna|Mel|Joyce|Eason|Mika|JC)(?![A-Za-z])|"
+    r"(?:华生|佳佳|小明说金融|团圆姐姐))",
+    re.I,
+)
+EXTERNAL_FORBIDDEN_PATHS_RE = re.compile(r"(?:/Users/(?:mikawang|[A-Za-z0-9._-]+)/|\.\./build/deck_shell\.html|内部审阅稿)")
+EXTERNAL_FORBIDDEN_KPI_RE = re.compile(r"(?<!\d)195(?!\d)")
+
+ANONYMIZED_7_QC_RULES_MD = """## 附：外部撰稿 7 条结构化质量校准清单（脱敏通用版）
+
+1. **格式与载体模板一致**：图文严格遵循 3:4 卡片（单页信息克制、无大黄块与孤立黄圆点）；活动直击、快剪脚本、报告解读各自按对应结构落稿，不混写。
+2. **官号视角与嘉宾身份清晰**：官方账号新闻稿严禁以“嘉宾出席”作为首句主新闻；导语必须先交代品牌主办、时间地点与核心发布，再清晰区分主办方、主持与受邀嘉宾角色。
+3. **图文复盘与视频配文分工**：快剪/短视频配文只需 1 个强钩子引入观看，严禁把活动全貌或图文正文完整复述一遍。
+4. **达人「换人检验」与真实场景**：多篇内容并置时避免重复铺垫背景；判断每篇切口是否绑定独特生活场景与真实决策视角，而非换谁都能念的通稿。
+5. **稳健替代「确定性」**：不以“百年名企的确定性”或“分红确定性”作绝对化表述，统一改为“跨越百年的稳健与长期承诺”或长期规划框架。
+6. **严格区分集团与香港历史**：永明金融集团 1865 年创立于加拿大（逾 160 年）；香港永明 1892 年扎根香港（逾 130 年，2027 年 2 月 22 日为入港 135 周年，此前不写“逾 135 年”）。
+7. **报告解读先立问题、明晰归属**：开篇先说明“为什么单一维度/常规视角不够看”再给数据；明确区分发布方、第三方调研执行方与品牌案例，避免暗示品牌直接收集用户隐私数据。
+"""
+
+
+def _now_cst_iso() -> str:
+    return dt.datetime.now(TZ).isoformat(timespec="seconds")
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any], *, chmod_600: bool = False) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if chmod_600:
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+    os.replace(tmp, path)
+
+
+def estimate_tokens(text: str) -> int:
+    """Quick CJK-aware token estimate (~0.6 tok/CJK char + ~0.28 tok/ASCII char)."""
+    if not text:
+        return 0
+    cjk = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
+    other = len(text) - cjk
+    return int(cjk * 0.65 + other * 0.28) + 1
+
+
+# ---------------- KB Loading & Selective Routing ----------------
+
+
+def get_kb_status(tenant: TenantConfig) -> dict[str, Any]:
+    """Return safe, reader-facing KB availability summary (no raw server paths)."""
+    kb_dir = tenant.kb_dir
+    expected = list(tenant.kb_files)
+    manifest: dict[str, Any] = {}
+    manifest_path = kb_dir / "manifest.json"
+    if manifest_path.is_file():
+        try:
+            loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                manifest = loaded
+        except Exception:
+            manifest = {}
+
+    present: list[dict[str, Any]] = []
+    missing: list[str] = []
+    total_tokens = 0
+    for fname in expected:
+        fp = kb_dir / fname
+        if fp.is_file():
+            content = fp.read_text(encoding="utf-8", errors="replace")
+            toks = estimate_tokens(content)
+            total_tokens += toks
+            present.append({"file": fname, "bytes": fp.stat().st_size, "est_tokens": toks})
+        else:
+            missing.append(fname)
+
+    staged = len(present) > 0
+    return {
+        "staged": staged,
+        "ready_count": len(present),
+        "expected_count": len(expected),
+        "total_est_tokens": total_tokens,
+        "exported_at": str(manifest.get("exported_at") or ""),
+        "files": present,
+        "missing_files": missing,
+        "warning": (
+            ""
+            if staged and not missing
+            else (
+                "知识库尚未同步到当前环境，系统将以通用合规基线与您提供的材料运行，事实与数字请务必核对 [待核]。"
+                if not staged
+                else f"知识库部分文件缺失（{', '.join(missing)}），请及时同步最新 KB。"
+            )
+        ),
+    }
+
+
+def _read_kb_file(tenant: TenantConfig, filename: str) -> str:
+    fp = tenant.kb_dir / filename
+    if not fp.is_file():
+        return ""
+    return fp.read_text(encoding="utf-8", errors="replace").strip()
+
+
+def extract_column_demos(demos_md: str, column: str = "", *, max_chars: int = 3800) -> str:
+    """Selectively extract 1-2 column-matched demo excerpts from 06_column_demos_sanitized.md."""
+    if not demos_md:
+        return ""
+    sections = re.split(r"(?m)(?=^#{1,2}\s+)", demos_md)
+    sections = [s.strip() for s in sections if s.strip()]
+    if not sections:
+        return demos_md[:max_chars]
+
+    if column:
+        matched = [s for s in sections if column in s]
+        if matched:
+            combined = "\n\n---\n\n".join(matched[:2])
+            return combined[:max_chars]
+
+    # Fallback: first non-preamble demo section or compact head
+    demo_like = [s for s in sections if re.search(r"(?:Demo|样稿|P1|封面)", s, re.I)]
+    picked = demo_like[0] if demo_like else sections[0]
+    return picked[:max_chars]
+
+
+def format_posts_summary_compact(raw_json: str, *, max_items: int = 45) -> str:
+    """Format 07_posts_published_summary.json into a compact dedup table for /angle."""
+    if not raw_json:
+        return ""
+    try:
+        data = json.loads(raw_json)
+    except Exception:
+        return ""
+    posts = data.get("posts") if isinstance(data, dict) else (data if isinstance(data, list) else [])
+    if not isinstance(posts, list) or not posts:
+        return ""
+    lines = ["## 历史已发小红书笔记摘要（仅用于 /angle 防撞题核查）"]
+    for item in posts[:max_items]:
+        if not isinstance(item, dict):
+            continue
+        date = str(item.get("date") or "").strip()
+        title = str(item.get("title") or "").strip()
+        if not title:
+            continue
+        tags = item.get("tags") or []
+        tag_str = " ".join(f"#{str(t).lstrip('#')}" for t in tags[:4] if str(t).strip())
+        lines.append(f"- {date} | {title}" + (f" ({tag_str})" if tag_str else ""))
+    return "\n".join(lines)
+
+
+def build_workflow_kb_context(
+    tenant: TenantConfig,
+    workflow: Literal["angle", "draft", "qc", "interview"],
+    *,
+    column: str = "",
+) -> dict[str, Any]:
+    """Selectively route KB files to stay inside the ~13k-21k token sweet spot."""
+    status = get_kb_status(tenant)
+    chunks: list[str] = []
+    loaded_files: list[str] = []
+
+    core_map: dict[str, tuple[str, ...]] = {
+        "angle": (
+            "01_brand_facts_verified.md",
+            "02_compliance_redlines.md",
+            "03_brand_voice.md",
+            "04_editorial_positioning_5columns.md",
+            "08_hnw_strategy_synthesis.md",
+        ),
+        "draft": (
+            "01_brand_facts_verified.md",
+            "02_compliance_redlines.md",
+            "03_brand_voice.md",
+            "04_editorial_positioning_5columns.md",
+            "05_qc_rubric.md",
+            "08_hnw_strategy_synthesis.md",
+        ),
+        "qc": (
+            "01_brand_facts_verified.md",
+            "02_compliance_redlines.md",
+            "03_brand_voice.md",
+            "04_editorial_positioning_5columns.md",
+            "05_qc_rubric.md",
+        ),
+        "interview": (
+            "01_brand_facts_verified.md",
+            "02_compliance_redlines.md",
+            "03_brand_voice.md",
+            "04_editorial_positioning_5columns.md",
+            "08_hnw_strategy_synthesis.md",
+        ),
+    }
+
+    verified_facts_text = ""
+    for fname in core_map.get(workflow, ()):
+        content = _read_kb_file(tenant, fname)
+        if content:
+            chunks.append(f"<!-- KB:{fname} -->\n{content}")
+            loaded_files.append(fname)
+            if fname == "01_brand_facts_verified.md":
+                verified_facts_text = content
+
+    if workflow == "draft":
+        demos_raw = _read_kb_file(tenant, "06_column_demos_sanitized.md")
+        if demos_raw:
+            excerpt = extract_column_demos(demos_raw, column=column)
+            if excerpt:
+                chunks.append(f"<!-- KB:06_column_demos_sanitized.md (matched:{column or 'default'}) -->\n{excerpt}")
+                loaded_files.append("06_column_demos_sanitized.md")
+
+    if workflow == "angle":
+        posts_raw = _read_kb_file(tenant, "07_posts_published_summary.json")
+        compact_posts = format_posts_summary_compact(posts_raw)
+        if compact_posts:
+            chunks.append(compact_posts)
+            loaded_files.append("07_posts_published_summary.json")
+
+    context_text = "\n\n---\n\n".join(chunks)
+    return {
+        "context_text": context_text,
+        "verified_facts_text": verified_facts_text,
+        "loaded_files": loaded_files,
+        "est_tokens": estimate_tokens(context_text),
+        "staged": status["staged"],
+        "warning": status["warning"],
+    }
+
+
+# ---------------- Seeds Loading & Atomic In-UI Claim ----------------
+
+
+def load_seeds(
+    tenant: TenantConfig,
+    *,
+    pillar: str = "",
+    xhs_column: str = "",
+    claim_status: str = "",
+    q: str = "",
+) -> dict[str, Any]:
+    """Load seeds_latest.json with optional filtering and graceful empty fallback."""
+    path = tenant.seeds_path
+    if not path.is_file():
+        return {
+            "project_id": tenant.tenant_id,
+            "updated_at": "",
+            "generated_at": "",
+            "archive_url": "",
+            "available": False,
+            "total": 0,
+            "seeds": [],
+        }
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {
+            "project_id": tenant.tenant_id,
+            "updated_at": "",
+            "generated_at": "",
+            "archive_url": "",
+            "available": False,
+            "total": 0,
+            "seeds": [],
+        }
+
+    seeds_all = raw.get("seeds") if isinstance(raw, dict) else []
+    if not isinstance(seeds_all, list):
+        seeds_all = []
+
+    p_filter = pillar.strip()
+    c_filter = xhs_column.strip()
+    cs_filter = claim_status.strip().lower()
+    q_filter = q.strip().lower()
+
+    filtered: list[dict[str, Any]] = []
+    for s in seeds_all:
+        if not isinstance(s, dict):
+            continue
+        if p_filter and str(s.get("pillar") or "").strip() != p_filter:
+            continue
+        if c_filter and str(s.get("xhs_column") or "").strip() != c_filter:
+            continue
+        claim_obj = s.get("claim") if isinstance(s.get("claim"), dict) else {}
+        status_val = str(claim_obj.get("status") or "unclaimed").strip().lower()
+        if cs_filter in ("claimed", "unclaimed") and status_val != cs_filter:
+            continue
+        if q_filter:
+            seed_sub = s.get("content_seed") if isinstance(s.get("content_seed"), dict) else {}
+            haystack = " ".join(
+                [
+                    str(s.get("headline") or ""),
+                    str(s.get("source_subject") or ""),
+                    " ".join(str(x) for x in (s.get("what_happened") or [])),
+                    str(s.get("highlight_mechanism") or ""),
+                    str(seed_sub.get("xhs_angle_title") or ""),
+                    str(s.get("pillar") or ""),
+                    str(s.get("xhs_column") or ""),
+                ]
+            ).lower()
+            if q_filter not in haystack:
+                continue
+        filtered.append(s)
+
+    ts = str(raw.get("updated_at") or raw.get("generated_at") or "")
+    return {
+        "project_id": str(raw.get("project_id") or tenant.tenant_id),
+        "updated_at": ts,
+        "generated_at": ts,
+        "archive_url": str(raw.get("archive_url") or ""),
+        "available": True,
+        "total": len(seeds_all),
+        "filtered_total": len(filtered),
+        "seeds": filtered,
+    }
+
+
+def claim_seed(
+    tenant: TenantConfig,
+    seed_id: str,
+    *,
+    action: Literal["claim", "unclaim"],
+    actor: str,
+    display_name: str = "",
+    note: str = "",
+) -> dict[str, Any]:
+    """Atomically claim or release a seed in both memory.json['seed_claims'] and exports/seeds_latest.json."""
+    target_id = seed_id.strip()
+    if not target_id:
+        raise ValueError("seed_id cannot be empty")
+    if action not in ("claim", "unclaim"):
+        raise ValueError(f"Unsupported claim action: {action!r}")
+
+    seeds_path = tenant.seeds_path
+    if not seeds_path.is_file():
+        raise KeyError(f"seeds_latest.json not found for tenant {tenant.tenant_id}")
+
+    seeds_payload = json.loads(seeds_path.read_text(encoding="utf-8"))
+    seeds_list = seeds_payload.get("seeds") if isinstance(seeds_payload, dict) else None
+    if not isinstance(seeds_list, list):
+        raise KeyError(f"Seed {target_id!r} not found")
+
+    matched_seed: dict[str, Any] | None = None
+    for item in seeds_list:
+        if isinstance(item, dict) and str(item.get("seed_id") or "").strip() == target_id:
+            matched_seed = item
+            break
+    if matched_seed is None:
+        raise KeyError(f"Seed {target_id!r} not found")
+
+    now = _now_cst_iso()
+    who = (display_name or actor).strip()
+    if action == "claim":
+        claim_record = {
+            "status": "claimed",
+            "claimed_by": who,
+            "claimed_at": now,
+            "note": note.strip(),
+        }
+        memory_record = {
+            **claim_record,
+            "claimed_by_user": actor.strip(),
+            "source": "content_studio",
+        }
+    else:
+        claim_record = {
+            "status": "unclaimed",
+            "claimed_by": "",
+            "claimed_at": "",
+            "note": "",
+        }
+        memory_record = {
+            **claim_record,
+            "released_by": who,
+            "released_by_user": actor.strip(),
+            "released_at": now,
+            "source": "content_studio",
+        }
+
+    # 1. Atomically update memory.json["seed_claims"] while preserving all other keys
+    memory_path = tenant.project_state_dir / "memory.json"
+    memory_data: dict[str, Any] = {}
+    if memory_path.is_file():
+        try:
+            loaded = json.loads(memory_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                memory_data = loaded
+        except Exception:
+            memory_data = {}
+    seed_claims = memory_data.get("seed_claims")
+    if not isinstance(seed_claims, dict):
+        seed_claims = {}
+    seed_claims[target_id] = memory_record
+    memory_data["seed_claims"] = seed_claims
+    _atomic_write_json(memory_path, memory_data, chmod_600=True)
+
+    # 2. Atomically update seed["claim"] in place inside exports/seeds_latest.json
+    matched_seed["claim"] = claim_record
+    _atomic_write_json(seeds_path, seeds_payload)
+
+    return matched_seed
+
+
+# ---------------- On-the-Fly Sanitized External Brief Zip ----------------
+
+
+def sanitize_for_external_pack(filename: str, content: str) -> str:
+    """Strip internal review-evidence sections, names, local paths, and KPI references."""
+    text = content or ""
+    if filename == "05_qc_rubric.md":
+        # Remove marker-fenced or heading-fenced internal historical review-evidence calibration section
+        text = re.sub(
+            r"(?ms)<!--\s*INTERNAL_QC_CALIBRATION_START\s*-->.*?<!--\s*INTERNAL_QC_CALIBRATION_END\s*-->",
+            "",
+            text,
+        )
+        text = re.sub(
+            r"(?ms)^##\s+内部历史审稿校准参考.*$",
+            "",
+            text,
+        ).strip()
+        text = (text + "\n\n" + ANONYMIZED_7_QC_RULES_MD).strip()
+
+    # Strip any lines containing internal names, local paths, or internal 195-post KPI
+    clean_lines: list[str] = []
+    for line in text.splitlines():
+        if EXTERNAL_FORBIDDEN_NAMES_RE.search(line):
+            continue
+        if EXTERNAL_FORBIDDEN_KPI_RE.search(line):
+            continue
+        cleaned = EXTERNAL_FORBIDDEN_PATHS_RE.sub("", line)
+        clean_lines.append(cleaned)
+    return "\n".join(clean_lines).strip() + "\n"
+
+
+def _verify_external_clean(filename: str, text: str) -> None:
+    """Fail-closed leak check before emitting external brief pack bytes."""
+    for label, pattern in (
+        ("internal/client/KOL name", EXTERNAL_FORBIDDEN_NAMES_RE),
+        ("local workspace path", EXTERNAL_FORBIDDEN_PATHS_RE),
+        ("internal KPI target", EXTERNAL_FORBIDDEN_KPI_RE),
+    ):
+        m = pattern.search(text)
+        if m:
+            raise ValueError(f"External pack leak check failed in {filename}: matched {label} ({m.group(0)!r})")
+
+
+def build_external_brief_zip(tenant: TenantConfig) -> tuple[bytes, str]:
+    """Generate an on-the-fly sanitized external brief .zip aligned with export_sunlife_kb.py whitelist.
+
+    Emits strictly the whitelisted files (01..06, keeping canonical 05_qc_rubric.md anonymized) + manifest.json.
+    """
+    now = dt.datetime.now(TZ)
+    today_str = now.strftime("%Y%m%d")
+    zip_name = f"{tenant.tenant_id}_external_brief_pack_{today_str}.zip"
+
+    target_files = tenant.external_pack_files or (
+        "01_brand_facts_verified.md",
+        "02_compliance_redlines.md",
+        "03_brand_voice.md",
+        "04_editorial_positioning_5columns.md",
+        "05_qc_rubric.md",
+        "06_column_demos_sanitized.md",
+    )
+
+    packed: dict[str, str] = {}
+    for fname in target_files:
+        raw = _read_kb_file(tenant, fname)
+        if not raw:
+            continue
+        sanitized = sanitize_for_external_pack(fname, raw)
+        _verify_external_clean(fname, sanitized)
+        packed[fname] = sanitized
+
+    if "05_qc_rubric.md" not in packed:
+        qc_only = ANONYMIZED_7_QC_RULES_MD.strip() + "\n"
+        _verify_external_clean("05_qc_rubric.md", qc_only)
+        packed["05_qc_rubric.md"] = qc_only
+
+    manifest_files: dict[str, dict[str, Any]] = {}
+    total_bytes = 0
+    total_tokens = 0
+    for fname, content in packed.items():
+        raw_bytes = content.encode("utf-8")
+        toks = estimate_tokens(content)
+        total_bytes += len(raw_bytes)
+        total_tokens += toks
+        manifest_files[fname] = {
+            "bytes": len(raw_bytes),
+            "est_tokens": toks,
+            "sha256": hashlib.sha256(raw_bytes).hexdigest(),
+        }
+
+    manifest_payload = {
+        "schema_version": "1.0",
+        "pack_type": "external_anonymized",
+        "tenant_id": tenant.tenant_id,
+        "display_name": tenant.display_name,
+        "publication_positioning": tenant.publication_positioning or "家庭财富刊物",
+        "persona_name": tenant.persona_name or "专业克制的长期伙伴",
+        "columns": list(tenant.columns),
+        "exported_at": now.isoformat(timespec="seconds"),
+        "usage_note": (
+            "本包已去除所有内部讨论、审稿人名、项目排期与非公开信息，仅用于外部撰稿对齐口径与风格。"
+            "所有品牌事实与数据须严格以 01_brand_facts_verified.md 及本次需求为准，未核实数字一律标注 [待核]。"
+        ),
+        "file_count": len(manifest_files),
+        "total_bytes": total_bytes,
+        "total_est_tokens": total_tokens,
+        "files": manifest_files,
+    }
+    manifest_text = json.dumps(manifest_payload, ensure_ascii=False, indent=2) + "\n"
+    _verify_external_clean("manifest.json", manifest_text)
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for fname, content in packed.items():
+            zf.writestr(fname, content)
+        zf.writestr("manifest.json", manifest_text)
+
+    return buf.getvalue(), zip_name

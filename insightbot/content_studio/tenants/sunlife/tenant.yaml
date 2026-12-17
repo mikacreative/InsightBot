@@ -1,0 +1,67 @@
+tenant_id: sunlife
+display_name: "Sun Life 永明 · 家庭财富刊物工作室"
+subtitle: "清透的百年内行 · 小红书内容生产与合规工作台"
+brand_accent: "#003946"
+brand_gold: "#EAB308"
+persona_name: "清透的百年内行"
+publication_positioning: "一本家庭财富刊物"
+
+kb_dir: "/home/ubuntu/sunlife_agent_kb"
+kb_subdir: "sunlife_agent_kb"
+project_state_dir: "~/.local/state/insightbot-adaptive/projects/sunlife"
+seeds_path: "~/.local/state/insightbot-adaptive/projects/sunlife/exports/seeds_latest.json"
+
+linter_name: "sunlife"
+default_model: "deepseek-v4.1-flash-1017"
+
+pillars:
+  - "财富"
+  - "传承"
+  - "下一代"
+  - "健康"
+  - "竞品与监管"
+
+columns:
+  - "家业有明方"
+  - "保障有明解"
+  - "思考有明见"
+  - "时间有明迹"
+  - "新事有明讯"
+
+content_types:
+  - "刊物图文"
+  - "活动首发直击"
+  - "快剪脚本+配文"
+  - "报告解读"
+
+review_gates:
+  - "方向送审"
+  - "达人分发"
+  - "成品送审"
+  - "改稿复核"
+
+interviewee_roles:
+  - "精算师"
+  - "产品开发"
+  - "Hero Agent"
+  - "FSP 讲师/学员"
+  - "高管"
+  - "理赔服务团队"
+
+kb_files:
+  - "01_brand_facts_verified.md"
+  - "02_compliance_redlines.md"
+  - "03_brand_voice.md"
+  - "04_editorial_positioning_5columns.md"
+  - "05_qc_rubric.md"
+  - "06_column_demos_sanitized.md"
+  - "07_posts_published_summary.json"
+  - "08_hnw_strategy_synthesis.md"
+
+external_pack_files:
+  - "01_brand_facts_verified.md"
+  - "02_compliance_redlines.md"
+  - "03_brand_voice.md"
+  - "04_editorial_positioning_5columns.md"
+  - "05_qc_rubric.md"
+  - "06_column_demos_sanitized.md"

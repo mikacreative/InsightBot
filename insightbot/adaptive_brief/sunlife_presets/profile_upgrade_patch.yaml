@@ -1,0 +1,84 @@
+# Sun Life 香港永明金融 — Profile 升级补丁参考模板（Reference Patch Only）
+# 注意：本文件仅作为未来经 Mika 明确授权后合并到云端
+# `~/.local/state/insightbot-adaptive/projects/sunlife/profile.yaml`（当前云端 profile_rev: 20261215-02）
+# 的增量参考模板，切勿直接覆盖云端既有 semantic / sections / guidelines / cc 配置！
+
+# 1. 节奏切换：每日 -> 周一/三/五 10:30 CST + 1st Mon 小红书月度专题 + 2nd & 4th Mon 双周播客书单专刊（零碰撞）
+schedule:
+  enabled: true
+  hour: 10
+  minute: 30
+  days_of_week: [0, 2, 4]  # 周一、周三、周五
+  default_edition: "daily"
+  monthly_first_monday_edition: "monthly_xhs"
+  nth_weekday_overrides:
+    - weekday: 0           # 周一
+      nth: [2, 4]          # 第 2、4 个周一（与第 1 个周一 monthly_xhs 零碰撞）
+      edition: "biweekly_podcast_book"
+
+# 2. Opt-in 结构化分类与小红书选题种子（触发 synthesizer 12,288 completion tokens 上限与枚举硬校验）
+procedural_patch:
+  taxonomy:
+    pillars:
+      - "财富"
+      - "传承"
+      - "下一代"
+      - "健康"
+      - "竞品与监管"
+    xhs_columns:
+      - "家业有明方"
+      - "保障有明解"
+      - "思考有明见"
+      - "时间有明迹"
+      - "新事有明讯"
+    enable_horizon: true
+    enable_content_seed: true
+
+# 3. 归档页与认领回邮闭环开关
+delivery_patch:
+  publish_archive: true
+  claim_poll_enabled: true
+
+# 4. 新增本地零/低成本连接器配置（注册于 LOCAL_ONLY_CONNECTORS，不走 social-fetch-mcp）
+connectors_patch:
+  xiaoyuzhou_podcast:
+    enabled: false  # 默认仅在 biweekly_podcast_book 档位启用
+    sources_file: "podcast_sources.yaml"
+    rsshub_base: "http://127.0.0.1:1200"
+    max_age_days: 21
+    max_per_source: 4
+    max_transcribe_episodes: 3
+    max_duration_minutes: 120
+    max_asr_budget_cny: 4.0
+    max_shownotes_fallback: 4
+  book_pool:
+    enabled: false  # 默认仅在 biweekly_podcast_book 档位启用
+    cards_path: "book_cards.yaml"
+    max_cards: 2
+
+# 5. 新增第 3 档位：双周播客与书单深潜专刊
+editions_patch:
+  biweekly_podcast_book:
+    edition_title: "播客与书单深潜专刊"
+    subject_prefix: "Sun Life · 播客与书单深潜专刊"
+    window_label: "近 21 天精选商业/财富/健康播客全文精炼与常青书单"
+    collection_mode: "local"
+    connectors_only:
+      - "xiaoyuzhou_podcast"
+      - "book_pool"
+      - "web_search"
+    connector_overrides:
+      xiaoyuzhou_podcast:
+        enabled: true
+      book_pool:
+        enabled: true
+        max_cards: 2
+      web_search:
+        enabled: true
+        max_queries: 2
+        max_fetches: 1
+    max_findings: 6
+    edition_focus: >-
+      本期为双周播客与书单深潜专刊：重点从精选中文播客全文精炼与经典书卡中提炼反常识视角、
+      35-55岁高净值家庭深层张力与长周期议题，优先产出适合『思考有明见』『家业有明方』『时间有明迹』
+      的高质感长线小红书选题种子；严禁直接粘贴长段播客逐字稿。

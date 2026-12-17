@@ -22,6 +22,10 @@ def _esc(val: Any) -> str:
     return html.escape(str(val or ""), quote=True)
 
 
+def _is_http_url(url: Any) -> bool:
+    return str(url or "").strip().startswith(("http://", "https://"))
+
+
 def _brand_short(brief: BriefPackage) -> str:
     name = (brief.display_name or brief.project_id or "品牌").strip()
     if "Sun Life" in name:
@@ -195,18 +199,47 @@ def render_email_html(brief: BriefPackage, *, internal_mode: bool = True) -> str
             if not tf:
                 continue
             date_tag = f" ({tf.published_at})" if tf.published_at else ""
-            src_links.append(
-                f"<a href='{_esc(tf.url)}' style='color:#0b3b3c;text-decoration:underline;'>"
-                f"{_esc(tf.source_name)}{_esc(date_tag)}</a>"
-            )
+            if _is_http_url(tf.url):
+                src_links.append(
+                    f"<a href='{_esc(tf.url)}' style='color:#0b3b3c;text-decoration:underline;'>"
+                    f"{_esc(tf.source_name)}{_esc(date_tag)}</a>"
+                )
+            else:
+                src_links.append(
+                    f"<span style='color:#475569;'>{_esc(tf.source_name)}{_esc(date_tag)}</span>"
+                )
         src_html = " &nbsp;·&nbsp; ".join(src_links) if src_links else "详见事实页"
 
         subject_pill = (
             f"<span style='display:inline-block;font-size:11px;font-weight:600;color:#475569;"
-            f"background:#f1f5f9;padding:2px 8px;border-radius:999px;'>{_esc(f.source_subject)}</span>"
+            f"background:#f1f5f9;padding:2px 8px;border-radius:999px;margin-right:4px;'>{_esc(f.source_subject)}</span>"
             if f.source_subject
             else ""
         )
+        pillar_pill = (
+            f"<span style='display:inline-block;font-size:10.5px;font-weight:700;color:#0b3b3c;"
+            f"background:#e6f4f4;padding:2px 8px;border-radius:999px;margin-right:4px;'>{_esc(f.pillar)}</span>"
+            if f.pillar
+            else ""
+        )
+        column_pill = (
+            f"<span style='display:inline-block;font-size:10.5px;font-weight:700;color:#92400e;"
+            f"background:#fef3c7;padding:2px 8px;border-radius:999px;margin-right:4px;'>{_esc(f.xhs_column)}</span>"
+            if f.xhs_column
+            else ""
+        )
+        seed_teaser_html = ""
+        if f.content_seed and f.content_seed.xhs_angle_title:
+            jump_part = (
+                f" &nbsp;<a href='{_esc(anchor_url)}' style='color:#0b3b3c;font-weight:600;text-decoration:none;'>展开与避坑 →</a>"
+                if anchor_url
+                else ""
+            )
+            seed_teaser_html = (
+                "<div style='margin:6px 0 4px;padding:6px 10px;background:#f0fdf4;border:1px solid #bbf7d0;"
+                "border-radius:6px;font-size:12px;line-height:1.5;color:#14532d;'>"
+                f"<strong>小红书选题切口：</strong>{_esc(f.content_seed.xhs_angle_title)}{jump_part}</div>"
+            )
 
         # In compact multi-section mode, render visuals on at most 2 headline findings to keep email airy
         visual_html = ""
@@ -228,13 +261,14 @@ def render_email_html(brief: BriefPackage, *, internal_mode: bool = True) -> str
                 "<div style='margin-bottom:6px;'>"
                 f"<span style='display:inline-block;font-size:10.5px;font-weight:700;color:{fg};background:{bg};"
                 f"padding:2px 8px;border-radius:999px;margin-right:6px;'>0{idx} · {label}</span>"
-                f"{subject_pill}"
+                f"{pillar_pill}{column_pill}{subject_pill}"
                 "</div>"
                 f"<div style='font-size:15.5px;font-weight:700;color:#0f172a;line-height:1.4;margin-bottom:7px;'>{_esc(f.headline)}</div>"
                 f"<div style='font-size:13px;line-height:1.6;color:#334155;margin-bottom:8px;'>{_esc(facts_text)}</div>"
                 + visual_html
                 + f"<div style='margin:8px 0 6px;padding:8px 12px;background:#fffbeb;border-left:3px solid #d99b00;border-radius:0 6px 6px 0;font-size:12.5px;line-height:1.55;color:#1e293b;'>"
                 f"<strong style='color:#92400e;'>对 {_esc(_brand_short(brief))} 启示：</strong>{_esc(f.brand_relevance)}</div>"
+                + seed_teaser_html
                 + f"<div style='font-size:11.5px;color:#64748b;margin-top:6px;'>出处：{src_html}{deep_link}</div>"
                 + "</div></td></tr>"
             )
@@ -257,7 +291,7 @@ def render_email_html(brief: BriefPackage, *, internal_mode: bool = True) -> str
                 "<div style='margin-bottom:8px;'>"
                 f"<span style='display:inline-block;font-size:11px;font-weight:700;color:{fg};background:{bg};"
                 f"padding:2px 9px;border-radius:999px;margin-right:6px;'>0{idx} · {label}</span>"
-                f"{subject_pill}"
+                f"{pillar_pill}{column_pill}{subject_pill}"
                 "</div>"
                 f"<div style='font-size:17px;font-weight:700;color:#0f172a;line-height:1.4;margin-bottom:10px;'>{_esc(f.headline)}</div>"
                 f"<ul style='margin:0 0 10px 18px;padding:0;'>{bullets_html}</ul>"
@@ -270,6 +304,7 @@ def render_email_html(brief: BriefPackage, *, internal_mode: bool = True) -> str
                 + visual_html
                 + f"<div style='margin:12px 0 8px;padding:11px 14px;background:#fffbeb;border-left:3px solid #d99b00;border-radius:0 6px 6px 0;font-size:13px;line-height:1.65;color:#1e293b;'>"
                 f"<strong style='color:#92400e;'>对 {_esc(_brand_short(brief))} 启示：</strong>{_esc(f.brand_relevance)}</div>"
+                + seed_teaser_html
                 + (
                     f"<div style='font-size:12px;line-height:1.55;color:#475569;margin-top:6px;'>"
                     f"<strong>可讨论问题：</strong>{_esc(f.discussion_question)}</div>"
@@ -300,12 +335,23 @@ def render_email_html(brief: BriefPackage, *, internal_mode: bool = True) -> str
         else ""
     )
 
+    archive_link_html = (
+        "<div style='margin-bottom:8px;'>"
+        f"<a href='{_esc(brief.archive_url)}' style='color:#0b3b3c;font-weight:700;text-decoration:underline;'>"
+        "打开历史简报与选题归档库（按支柱/栏目/认领状态筛选）→</a>"
+        "</div>"
+        if _is_http_url(brief.archive_url)
+        else ""
+    )
+
     reply_footer = (
+        f"{archive_link_html}"
         "<div style='margin-bottom:6px;'>"
-        "<strong>直接回复本邮件即可调整下期方向</strong>（例如拓宽维度、追问某一趋势或切换重点人群）。"
+        "<strong>快速认领选题：</strong>直接回复「<code>认领 #1 备注</code>」或「<code>释放 #1</code>」即可标记对应选题归属；"
+        "回复其他意见可调整下期观察方向。"
         "</div>"
         if internal_mode
-        else ""
+        else archive_link_html
     )
 
     return f"""<!doctype html>
@@ -364,18 +410,26 @@ def render_email_text(brief: BriefPackage) -> str:
         if f.section and f.section != cur_sec:
             cur_sec = f.section
             lines.append(f"=== {cur_sec} ===")
-        lines.append(f"{idx}. [{f.source_subject}] {f.headline}")
+        tags = [t for t in (f.pillar, f.xhs_column, f.source_subject) if t]
+        tag_str = " | ".join(tags)
+        lines.append(f"{idx}. [{tag_str}] {f.headline}")
         for b in f.what_happened:
             lines.append(f"   - {b}")
-        lines.append(f"   对 {brand_label} 启示：{f.brand_relevance}\n")
+        lines.append(f"   对 {brand_label} 启示：{f.brand_relevance}")
+        if f.content_seed and f.content_seed.xhs_angle_title:
+            lines.append(f"   小红书选题切口：{f.content_seed.xhs_angle_title}")
+        lines.append("")
     if brief.evidence_url:
-        lines.append(f"完整只读报告页：{brief.evidence_url}\n")
-    lines.append("直接回复本邮件即可调整下期方向。")
+        lines.append(f"完整只读报告页：{brief.evidence_url}")
+    if _is_http_url(brief.archive_url):
+        lines.append(f"历史简报与选题归档库：{brief.archive_url}")
+    lines.append("")
+    lines.append("直接回复「认领 #1 备注」可认领对应选题，或回复其他建议调整下期方向。")
     return "\n".join(lines)
 
 
 def _render_source_list_and_quotes(f_ids: list[str], takeaways: dict[str, str], fmap: dict[str, TextFact]) -> str:
-    """Render clean source list for web articles + curated verbatim quotes ONLY for social posts with comments."""
+    """Render clean source list for web articles + curated excerpts for social, podcast, and book cards."""
     source_rows: list[str] = []
     social_cards: list[str] = []
 
@@ -385,35 +439,57 @@ def _render_source_list_and_quotes(f_ids: list[str], takeaways: dict[str, str], 
             continue
         one_liner = takeaways.get(fid) or tf.content[:80].replace("\n", " ")
         date_str = tf.published_at or "—"
+        title_html = (
+            f"<a href='{_esc(tf.url)}' target='_blank' rel='noopener noreferrer'>{_esc(tf.title)} ↗</a>"
+            if _is_http_url(tf.url)
+            else f"<span class='src-plain-title'>{_esc(tf.title)}</span>"
+        )
         source_rows.append(
             "<li>"
             f"<div class='src-top'><span class='src-site'>{_esc(tf.source_name)}</span>"
             f"<span class='src-date'>{_esc(date_str)}</span>"
-            f"<a href='{_esc(tf.url)}' target='_blank' rel='noopener noreferrer'>{_esc(tf.title)} ↗</a></div>"
+            f"{title_html}</div>"
             f"<div class='src-note'>{_esc(one_liner)}</div>"
             "</li>"
         )
-        # Expand verbatim excerpts for social posts (XHS/Douyin) and podcast Shownotes
-        is_podcast = tf.content_level == "podcast_shownotes" or tf.source_name.startswith("播客")
-        if (tf.connector in ("justone_xhs", "justone_douyin") and (tf.comments or tf.content_level == "full_body")) or (is_podcast and tf.content):
+        # Expand structured excerpts for social posts (XHS/Douyin), podcast Shownotes/Digest, and Book cards
+        is_podcast_shownotes = tf.content_level == "podcast_shownotes" or (
+            tf.source_name.startswith("播客") and tf.content_level != "podcast_transcript_digest"
+        )
+        is_podcast_digest = tf.content_level == "podcast_transcript_digest"
+        is_book_card = tf.content_level == "book_card"
+        is_social = tf.connector in ("justone_xhs", "justone_douyin") and (tf.comments or tf.content_level == "full_body")
+
+        if is_social or ((is_podcast_shownotes or is_podcast_digest or is_book_card) and tf.content):
             m = tf.metrics or {}
-            pill = (
-                f"<span class='pill'>赞 {m.get('likes', 0)} · 藏 {m.get('collects', 0)} · 评 {m.get('comments', 0)}</span>"
-                if m
-                else ("<span class='pill'>播客 Shownotes</span>" if is_podcast else "")
-            )
+            if is_social and m:
+                pill = f"<span class='pill'>赞 {m.get('likes', 0)} · 藏 {m.get('collects', 0)} · 评 {m.get('comments', 0)}</span>"
+            elif is_podcast_digest:
+                pill = "<span class='pill'>播客全文精炼</span>"
+            elif is_book_card:
+                pill = "<span class='pill'>精选书单</span>"
+            elif is_podcast_shownotes:
+                pill = "<span class='pill'>播客 Shownotes</span>"
+            else:
+                pill = ""
+
             quote_items = []
             for c in tf.comments[:4]:
                 quote_items.append(
                     f"<li><strong>{_esc(c.get('author'))}</strong>"
                     f"<span class='muted'>（赞 {int(c.get('likes') or 0)}）</span>：{_esc(c.get('content'))}</li>"
                 )
-            max_len = 360 if is_podcast else 220
+            max_len = 600 if (is_podcast_digest or is_book_card) else (360 if is_podcast_shownotes else 220)
             excerpt = tf.content[:max_len].replace("\n", " ") + ("…" if len(tf.content) > max_len else "")
+            head_title = (
+                f"<a href='{_esc(tf.url)}' target='_blank' rel='noopener noreferrer'>{_esc(tf.title)} ↗</a>"
+                if _is_http_url(tf.url)
+                else f"<span>{_esc(tf.title)}</span>"
+            )
             social_cards.append(
                 "<div class='quote-card'>"
                 f"<div class='q-head'><strong>{_esc(tf.source_name)}</strong> · "
-                f"<a href='{_esc(tf.url)}' target='_blank' rel='noopener noreferrer'>{_esc(tf.title)} ↗</a> {pill}</div>"
+                f"{head_title} {pill}</div>"
                 f"<div class='q-excerpt'>“{_esc(excerpt)}”</div>"
                 + (f"<ul class='q-cmts'>{''.join(quote_items)}</ul>" if quote_items else "")
                 + "</div>"
@@ -421,7 +497,7 @@ def _render_source_list_and_quotes(f_ids: list[str], takeaways: dict[str, str], 
 
     parts: list[str] = []
     if social_cards:
-        parts.append(f"<div class='sub-label'>社媒 / 播客精选原声摘录</div>{''.join(social_cards)}")
+        parts.append(f"<div class='sub-label'>社媒 / 播客 / 书单精选摘录</div>{''.join(social_cards)}")
     if source_rows:
         parts.append(f"<div class='sub-label'>信息源清单（{len(source_rows)} 条）</div><ul class='src-list'>{''.join(source_rows)}</ul>")
     return "".join(parts)
@@ -446,9 +522,28 @@ def render_evidence_html(brief: BriefPackage) -> str:
         visual_html = _render_visual_web(f.visual)
         sources_html = _render_source_list_and_quotes(f.fact_ids, f.source_takeaways, fmap)
         subj = f"<span class='pill'>{_esc(f.source_subject)}</span>" if f.source_subject else ""
+        pillar_tag = f"<span class='pill pill-pillar'>{_esc(f.pillar)}</span>" if f.pillar else ""
+        col_tag = f"<span class='pill pill-col'>{_esc(f.xhs_column)}</span>" if f.xhs_column else ""
+        horizon_tag = f"<span class='pill pill-horizon'>{_esc(f.horizon)}</span>" if f.horizon else ""
+        seed_card_html = ""
+        if f.content_seed and (f.content_seed.xhs_angle_title or f.content_seed.expansion_lines or f.content_seed.compliance_pitfall):
+            exp_lis = "".join(f"<li>{_esc(line)}</li>" for line in f.content_seed.expansion_lines)
+            pitfall_html = (
+                f"<div class='seed-pitfall'><strong>合规避坑：</strong>{_esc(f.content_seed.compliance_pitfall)}</div>"
+                if f.content_seed.compliance_pitfall
+                else ""
+            )
+            seed_card_html = (
+                "<div class='seed-card'>"
+                "<div class='seed-kicker'>小红书选题种子</div>"
+                f"<div class='seed-title'>{_esc(f.content_seed.xhs_angle_title)}</div>"
+                + (f"<ul class='seed-lines'>{exp_lis}</ul>" if exp_lis else "")
+                + pitfall_html
+                + "</div>"
+            )
         finding_sections.append(
             f"<section id='{_esc(f.finding_id)}' class='finding-sec'>"
-            f"<div class='sec-head'><span class='badge' style='color:{fg};background:{bg};'>0{idx} · {label}</span>{subj}</div>"
+            f"<div class='sec-head'><span class='badge' style='color:{fg};background:{bg};'>0{idx} · {label}</span>{pillar_tag}{col_tag}{subj}{horizon_tag}</div>"
             f"<h2>{_esc(f.headline)}</h2>"
             f"<ul class='bullets'>{bullets}</ul>"
             + (
@@ -458,6 +553,7 @@ def render_evidence_html(brief: BriefPackage) -> str:
             )
             + visual_html
             + f"<div class='callout'><strong>对 {_esc(_brand_short(brief))} 启示：</strong>{_esc(f.brand_relevance)}</div>"
+            + seed_card_html
             + f"<div class='meta-grid'>"
             + f"<div><strong>可讨论问题：</strong>{_esc(f.discussion_question or '—')}</div>"
             + f"<div><strong>口径边界：</strong>{_esc(f.boundary)}</div>"
@@ -498,9 +594,18 @@ def render_evidence_html(brief: BriefPackage) -> str:
         f"<tr data-row='{_esc((tf.title + ' ' + tf.source_name + ' ' + tf.published_at).lower())}'>"
         f"<td>{_esc(tf.source_name)}</td>"
         f"<td>{_esc(tf.published_at or '—')}</td>"
-        f"<td><a href='{_esc(tf.url)}' target='_blank' rel='noopener noreferrer'>{_esc(tf.title)} ↗</a></td>"
-        f"</tr>"
+        + (
+            f"<td><a href='{_esc(tf.url)}' target='_blank' rel='noopener noreferrer'>{_esc(tf.title)} ↗</a></td>"
+            if _is_http_url(tf.url)
+            else f"<td><span>{_esc(tf.title)}</span></td>"
+        )
+        + "</tr>"
         for tf in brief.text_facts
+    )
+    archive_header_pill = (
+        f"<a class='archive-link' href='{_esc(brief.archive_url)}'>← 历史简报与选题归档库</a>"
+        if _is_http_url(brief.archive_url)
+        else ""
     )
 
     return f"""<!doctype html>
@@ -530,6 +635,18 @@ h3{{margin:0 0 8px;font-size:16px;color:var(--brand)}}
 .sec-head{{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px}}
 .badge{{display:inline-block;font-size:11.5px;font-weight:700;padding:3px 10px;border-radius:999px;white-space:nowrap}}
 .pill{{display:inline-block;font-size:11.5px;padding:2px 9px;border-radius:999px;background:#f1f5f9;color:#475569;font-weight:600}}
+.pill-pillar{{background:#e6f4f4;color:var(--brand)}}
+.pill-col{{background:#fef3c7;color:#92400e}}
+.pill-horizon{{background:#eef2ff;color:#3730a3}}
+.archive-link{{display:inline-block;margin-top:10px;font-size:12.5px;font-weight:700;color:var(--brand);background:#eef6f6;padding:4px 12px;border-radius:999px;text-decoration:none}}
+.archive-link:hover{{background:#dceeee}}
+.seed-card{{background:#f0fdf4;border:1px solid #bbf7d0;border-left:4px solid #15803d;border-radius:0 9px 9px 0;padding:13px 16px;margin:12px 0 14px}}
+.seed-kicker{{font-size:11px;font-weight:700;color:#15803d;letter-spacing:.05em;text-transform:uppercase;margin-bottom:4px}}
+.seed-title{{font-size:15px;font-weight:700;color:#14532d;margin-bottom:6px}}
+.seed-lines{{margin:0 0 6px;padding-left:18px;font-size:13.5px;color:#1e293b}}
+.seed-lines li{{margin:3px 0}}
+.seed-pitfall{{font-size:12.5px;color:#92400e;background:#fffbeb;padding:6px 10px;border-radius:6px;margin-top:6px}}
+.src-plain-title{{color:#0f172a;font-weight:600}}
 .bullets{{margin:0 0 12px;padding-left:20px;font-size:14.5px;color:#1e293b}}
 .bullets li{{margin:6px 0}}
 .mech{{font-size:14px;color:#334155;margin:10px 0 14px}}
@@ -582,6 +699,7 @@ footer{{text-align:center;font-size:12px;color:var(--muted);margin-top:26px}}
     <div class="kicker">YGGBi Strategy Intelligence &nbsp;·&nbsp; {_esc(brief.generated_at[:10])}</div>
     <h1>{_esc(brief.display_name)} · {_esc(_edition_heading(brief))}</h1>
     <div class="meta-row">{_esc(brief.scope_line)}</div>
+    {archive_header_pill}
     <div class="summary-box">
       <div style="font-size:15px;font-weight:600;color:#0f172a;">{_esc(brief.executive_summary)}</div>
       <div class="muted" style="margin-top:6px;">{_esc(brief.delta_vs_previous)}</div>

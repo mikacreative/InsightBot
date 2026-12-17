@@ -33,6 +33,12 @@ from zoneinfo import ZoneInfo
 
 from ._usage_log import flag_low_balance, update_observed_balance
 from .models import ConnectorStatus, MetricFact, TextFact
+from .podcast_transcript import XiaoyuzhouTranscriptProvider
+
+try:
+    import yaml as _yaml
+except ImportError:  # pragma: no cover
+    _yaml = None  # type: ignore[assignment]
 
 TZ = ZoneInfo("Asia/Shanghai")
 VENDORS_ENV = Path.home() / ".config/automationhub/vendors.env"
@@ -1420,6 +1426,146 @@ def _instagram_parse(data: Any, kw: str) -> list[dict[str, Any]]:
     return out
 
 
+class BookPoolConnector:
+    """Zero-cost local evergreen book-card rotation connector (`book_cards.yaml`).
+
+    Tracks full-history `used_pool_ids` (passed via `cfg["used_pool_ids"]` from `memory.json`)
+    so books never repeat until the entire pool has cycled cleanly.
+    """
+
+    name = "book_pool"
+
+    @staticmethod
+    def _load_cards(cfg: dict[str, Any]) -> tuple[list[dict[str, Any]], str]:
+        inline_cards = cfg.get("cards")
+        if isinstance(inline_cards, list) and inline_cards:
+            return [c for c in inline_cards if isinstance(c, dict)], "inline"
+
+        raw_path = str(cfg.get("cards_path") or "").strip()
+        if not raw_path and cfg.get("project_dir"):
+            raw_path = str(Path(str(cfg["project_dir"])) / "book_cards.yaml")
+        if not raw_path:
+            return [], "missing_path"
+
+        path = Path(raw_path).expanduser()
+        if not path.is_file():
+            return [], f"not_found:{path.name}"
+        if _yaml is None:
+            return [], "pyyaml_unavailable"
+
+        loaded = _yaml.safe_load(path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            raw_list = loaded.get("books") or loaded.get("cards") or []
+        elif isinstance(loaded, list):
+            raw_list = loaded
+        else:
+            raw_list = []
+        return [c for c in raw_list if isinstance(c, dict)], str(path.name)
+
+    @staticmethod
+    def _format_card_content(card: dict[str, Any]) -> str:
+        title = str(card.get("title") or "").strip()
+        author = str(card.get("author") or "").strip()
+        year = str(card.get("year") or "").strip()
+        pillar = str(card.get("pillar") or "").strip()
+        header = f"《{title}》" + (f"（{author}" + (f", {year}" if year else "") + "）" if author else "")
+        lines = [header]
+        if pillar:
+            lines.append(f"支柱：{pillar}")
+        angle = str(card.get("counterintuitive_angle") or "").strip()
+        if angle:
+            lines.append(f"反常识切口：{angle}")
+        insights = [str(x).strip() for x in (card.get("core_insights") or []) if str(x).strip()]
+        if insights:
+            lines.append("核心洞见：")
+            for ins in insights[:5]:
+                lines.append(f"- {ins}")
+        prompts = [str(x).strip() for x in (card.get("xhs_angle_prompts") or []) if str(x).strip()]
+        if prompts:
+            lines.append("小红书选题切口参考：")
+            for p in prompts[:3]:
+                lines.append(f"- {p}")
+        note = str(card.get("compliance_note") or "").strip()
+        if note:
+            lines.append(f"口径提醒：{note}")
+        return "\n".join(lines).strip()[:1600]
+
+    def collect(
+        self,
+        cfg: dict[str, Any],
+        start_fact_idx: int,
+        exclude_urls: set[str] | None = None,
+    ) -> tuple[list[TextFact], list[MetricFact], ConnectorStatus]:
+        if not cfg.get("enabled", False):
+            return [], [], ConnectorStatus(self.name, "skipped", note="disabled in profile")
+
+        cards, src_label = self._load_cards(cfg)
+        if not cards:
+            return [], [], ConnectorStatus(self.name, "skipped", note=f"no book cards available ({src_label})")
+
+        max_cards = max(1, min(4, int(cfg.get("max_cards", 2))))
+        pillar_filter = {str(p).strip() for p in (cfg.get("pillars") or []) if str(p).strip()}
+        used_ids = {str(x).strip() for x in (cfg.get("used_pool_ids") or []) if str(x).strip()}
+        exclude = set(exclude_urls or set())
+
+        normalized: list[dict[str, Any]] = []
+        for idx_c, raw in enumerate(cards, start=1):
+            bid = str(raw.get("id") or f"book-{idx_c:02d}").strip()
+            title = str(raw.get("title") or "").strip()
+            if not title:
+                continue
+            if pillar_filter and str(raw.get("pillar") or "").strip() not in pillar_filter:
+                continue
+            normalized.append({**raw, "id": bid, "title": title})
+
+        if not normalized:
+            return [], [], ConnectorStatus(self.name, "skipped", note="no matching book cards after filter")
+
+        unused = [
+            c
+            for c in normalized
+            if c["id"] not in used_ids and (str(c.get("url") or f"book://{c['id']}") not in exclude)
+        ]
+        cycle_reset = False
+        if not unused:
+            # Clean full-pool rotation once every card has been used
+            cycle_reset = True
+            unused = list(normalized)
+
+        picked = unused[:max_cards]
+        facts: list[TextFact] = []
+        idx = start_fact_idx
+        for card in picked:
+            bid = card["id"]
+            title = card["title"]
+            author = str(card.get("author") or "").strip()
+            year = str(card.get("year") or "").strip()
+            pillar = str(card.get("pillar") or "").strip()
+            url = str(card.get("url") or "").strip() or f"book://{bid}"
+            facts.append(
+                TextFact(
+                    fact_id=f"F{idx:03d}",
+                    connector=self.name,
+                    source_name=f"书单 · 《{title}》"[:50],
+                    title=f"《{title}》" + (f" · {author}" if author else ""),
+                    content=self._format_card_content(card),
+                    content_level="book_card",
+                    url=url,
+                    published_at=year,
+                    query=f"book_pool:{pillar or 'evergreen'}",
+                    metrics={
+                        "book_id": bid,
+                        "pillar": pillar,
+                        "cycle_reset": cycle_reset,
+                    },
+                )
+            )
+            idx += 1
+
+        note = f"{len(facts)}/{len(normalized)} book cards (zero cost" + (", cycle_reset" if cycle_reset else "") + ")"
+        return facts, [], ConnectorStatus(self.name, "ok", len(facts), 0, 0, 0.0, note)
+
+
 EXTENDED_CONNECTORS = {
     "justone_douyin": JustOneDouyinConnector(),
     "justone_wechat": JustOneWeChatConnector(),
@@ -1482,6 +1628,8 @@ EXTENDED_CONNECTORS = {
         item_parser=_instagram_parse,
     ),
     "rss": RssConnector(),
+    "xiaoyuzhou_podcast": XiaoyuzhouTranscriptProvider(),
+    "book_pool": BookPoolConnector(),
     "tikhub_social": TikHubSocialConnector(),
     "rnote_xhs": RnoteXhsConnector(),
     "jzl_wechat": JzlWeChatConnector(),

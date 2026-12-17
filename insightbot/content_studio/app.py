@@ -1,0 +1,516 @@
+"""Multi-tenant FastAPI application for Content Studio (/studio/<tenant_id>/).
+
+Topology (Option 3):
+- Serves all configured tenants under /studio/{tenant_id}/
+- 308 permanent redirect /sunlife-studio and /sunlife-studio/ -> /studio/sunlife/
+- Strictly internal team auth (admin | editor), scoped to allowed_tenants
+- ZERO public tenant listing API; unknown or unauthorized tenant returns HTTP 404
+- Every response carries X-Robots-Tag: noindex, nofollow, noarchive
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, Literal
+from urllib.parse import quote
+
+from fastapi import FastAPI, HTTPException, Request, Response, status
+from fastapi.responses import HTMLResponse, RedirectResponse
+from pydantic import BaseModel, Field
+
+from insightbot.adaptive_brief._llm import LLMError
+
+from . import __version__
+from .auth import (
+    CSRF_HEADER_NAME,
+    LoginRateLimiter,
+    SESSION_COOKIE_NAME,
+    SESSION_COOKIE_PATH,
+    StudioAuditLogger,
+    StudioSessionManager,
+    StudioUser,
+    StudioUserStore,
+    can_access_tenant,
+)
+from .kb_loader import build_external_brief_zip, claim_seed, get_kb_status, load_seeds
+from .linters import get_linter
+from .tenants import TenantConfig, TenantRegistry
+from .workflows import LLMCaller, WorkflowEngine
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+ALLOWED_STATIC_FILES: dict[str, str] = {
+    "style.css": "text/css; charset=utf-8",
+    "app.js": "application/javascript; charset=utf-8",
+}
+
+
+class LoginRequest(BaseModel):
+    username: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=1, max_length=256)
+
+
+class ClaimRequest(BaseModel):
+    action: Literal["claim", "unclaim"] = "claim"
+    note: str = Field(default="", max_length=240)
+
+
+class LintRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=50000)
+    source_text: str = Field(default="", max_length=50000)
+
+
+class WorkflowRunRequest(BaseModel):
+    # /angle
+    source_text: str = Field(default="", max_length=50000)
+    target_pillar: str = Field(default="", max_length=64)
+    target_column: str = Field(default="", max_length=64)
+    # /draft
+    brief_text: str = Field(default="", max_length=50000)
+    column: str = Field(default="", max_length=64)
+    content_type: str = Field(default="刊物图文", max_length=64)
+    pages: int = Field(default=6, ge=4, le=10)
+    pillar: str = Field(default="", max_length=64)
+    # /qc
+    draft_text: str = Field(default="", max_length=50000)
+    review_gate: str = Field(default="成品送审", max_length=64)
+    source_context: str = Field(default="", max_length=50000)
+    # /interview
+    interviewee_role: str = Field(default="精算师", max_length=64)
+    topic: str = Field(default="", max_length=10000)
+
+
+def _client_ip(request: Request) -> str:
+    xff = request.headers.get("x-forwarded-for", "").strip()
+    if xff:
+        return xff.split(",")[0].strip()
+    xri = request.headers.get("x-real-ip", "").strip()
+    if xri:
+        return xri
+    return request.client.host if request.client else "unknown"
+
+
+def _is_https_request(request: Request) -> bool:
+    proto = request.headers.get("x-forwarded-proto", "").strip().lower()
+    if proto:
+        return proto == "https"
+    return request.url.scheme == "https"
+
+
+def _require_csrf(request: Request) -> None:
+    if request.headers.get(CSRF_HEADER_NAME, "").strip() != "1":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Missing CSRF header")
+
+
+def create_app(
+    *,
+    registry: TenantRegistry | None = None,
+    user_store: StudioUserStore | None = None,
+    sessions: StudioSessionManager | None = None,
+    audit: StudioAuditLogger | None = None,
+    rate_limiter: LoginRateLimiter | None = None,
+    llm_caller: LLMCaller | None = None,
+) -> FastAPI:
+    tenants = registry or TenantRegistry()
+    users = user_store or StudioUserStore()
+    sess = sessions or StudioSessionManager()
+    aud = audit or StudioAuditLogger()
+    limiter = rate_limiter or LoginRateLimiter()
+    engine = WorkflowEngine(llm_caller=llm_caller)
+
+    app = FastAPI(
+        title="InsightBot Content Studio",
+        version=__version__,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
+    app.state.tenants = tenants
+    app.state.users = users
+    app.state.sessions = sess
+    app.state.audit = aud
+    app.state.engine = engine
+
+    @app.middleware("http")
+    async def security_headers_middleware(request: Request, call_next):
+        response = await call_next(request)
+        response.headers["X-Robots-Tag"] = "noindex, nofollow, noarchive"
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        return response
+
+    def _try_current_user(request: Request) -> StudioUser | None:
+        token = request.cookies.get(SESSION_COOKIE_NAME)
+        username = sess.verify(token)
+        if not username:
+            return None
+        return users.get_user(username)
+
+    def _require_tenant_access(request: Request, tenant_id: str) -> tuple[StudioUser, TenantConfig]:
+        user = _try_current_user(request)
+        if user is None:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required")
+        tenant = tenants.get(tenant_id)
+        if tenant is None or not can_access_tenant(user, tenant.tenant_id):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+        return user, tenant
+
+    def _render_index(tenant: TenantConfig, *, mode: Literal["app", "login"], user: StudioUser | None = None) -> HTMLResponse:
+        html_text = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+        bootstrap = {
+            "mode": mode,
+            "tenant_id": tenant.tenant_id,
+            "display_name": tenant.display_name,
+            "subtitle": tenant.subtitle,
+            "csrf_header": CSRF_HEADER_NAME,
+            "base_path": f"/studio/{tenant.tenant_id}",
+            "tenant": tenant.to_public_dict() if mode == "app" else {
+                "tenant_id": tenant.tenant_id,
+                "display_name": tenant.display_name,
+                "subtitle": tenant.subtitle,
+                "brand_accent": tenant.brand_accent,
+                "brand_gold": tenant.brand_gold,
+            },
+            "user": user.to_public_dict() if user else None,
+        }
+        # Prevent </script> injection inside inline JSON bootstrap
+        safe_json = json.dumps(bootstrap, ensure_ascii=False).replace("</", "<\\/")
+        html_text = html_text.replace("__STUDIO_TITLE__", tenant.display_name)
+        html_text = html_text.replace("__STUDIO_BOOTSTRAP_JSON__", safe_json)
+        return HTMLResponse(
+            content=html_text,
+            headers={"Cache-Control": "no-store"},
+        )
+
+    # ---------------- Health & Branded Redirects (NO public tenant listing!) ----------------
+
+    @app.get("/health")
+    @app.get("/studio/health")
+    def health() -> dict[str, Any]:
+        return {"status": "ok", "service": "content-studio", "version": __version__}
+
+    @app.get("/sunlife-studio")
+    @app.get("/sunlife-studio/")
+    def sunlife_alias_redirect() -> RedirectResponse:
+        return RedirectResponse(url="/studio/sunlife/", status_code=status.HTTP_308_PERMANENT_REDIRECT)
+
+    @app.get("/studio/static/{filename}")
+    def serve_static(filename: str) -> Response:
+        content_type = ALLOWED_STATIC_FILES.get(filename)
+        if not content_type:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+        fp = STATIC_DIR / filename
+        if not fp.is_file():
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+        return Response(
+            content=fp.read_bytes(),
+            media_type=content_type,
+            headers={"Cache-Control": "no-cache"},
+        )
+
+    # ---------------- Tenant UI Entrypoints ----------------
+
+    @app.get("/studio/{tenant_id}")
+    def tenant_slash_redirect(tenant_id: str, request: Request) -> Response:
+        tenant = tenants.get(tenant_id)
+        user = _try_current_user(request)
+        if tenant is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+        if user is not None and not can_access_tenant(user, tenant.tenant_id):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+        return RedirectResponse(url=f"/studio/{tenant.tenant_id}/", status_code=status.HTTP_308_PERMANENT_REDIRECT)
+
+    @app.get("/studio/{tenant_id}/login")
+    def tenant_login_page(tenant_id: str, request: Request) -> Response:
+        tenant = tenants.get(tenant_id)
+        if tenant is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+        user = _try_current_user(request)
+        if user is not None and can_access_tenant(user, tenant.tenant_id):
+            return RedirectResponse(url=f"/studio/{tenant.tenant_id}/", status_code=status.HTTP_302_FOUND)
+        return _render_index(tenant, mode="login")
+
+    @app.get("/studio/{tenant_id}/")
+    def tenant_workbench_page(tenant_id: str, request: Request) -> Response:
+        user = _try_current_user(request)
+        tenant = tenants.get(tenant_id)
+        if user is None:
+            if tenant is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+            return RedirectResponse(url=f"/studio/{tenant.tenant_id}/login", status_code=status.HTTP_302_FOUND)
+        if tenant is None or not can_access_tenant(user, tenant.tenant_id):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+        return _render_index(tenant, mode="app", user=user)
+
+    # ---------------- Auth Endpoints ----------------
+
+    @app.post("/studio/{tenant_id}/api/auth/login")
+    def login(tenant_id: str, body: LoginRequest, request: Request, response: Response) -> dict[str, Any]:
+        _require_csrf(request)
+        tenant = tenants.get(tenant_id)
+        if tenant is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+
+        ip = _client_ip(request)
+        if limiter.is_blocked(ip):
+            aud.record(
+                actor=body.username,
+                role="unknown",
+                tenant_id=tenant.tenant_id,
+                action="login",
+                ok=False,
+                ip=ip,
+                note="rate_limited",
+            )
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="登录尝试过于频繁，请 15 分钟后再试",
+            )
+
+        user = users.authenticate(body.username, body.password)
+        if not user:
+            limiter.record_failure(ip)
+            aud.record(
+                actor=body.username,
+                role="unknown",
+                tenant_id=tenant.tenant_id,
+                action="login",
+                ok=False,
+                ip=ip,
+                note="invalid_credentials",
+            )
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="用户名或密码错误")
+
+        if not can_access_tenant(user, tenant.tenant_id):
+            aud.record(
+                actor=user.username,
+                role=user.role,
+                tenant_id=tenant.tenant_id,
+                action="login",
+                ok=False,
+                ip=ip,
+                note="tenant_forbidden",
+            )
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+
+        limiter.reset(ip)
+        token = sess.issue(user.username)
+        response.set_cookie(
+            key=SESSION_COOKIE_NAME,
+            value=token,
+            max_age=sess.ttl_seconds,
+            httponly=True,
+            samesite="lax",
+            secure=_is_https_request(request),
+            path=SESSION_COOKIE_PATH,
+        )
+        aud.record(
+            actor=user.username,
+            role=user.role,
+            tenant_id=tenant.tenant_id,
+            action="login",
+            ok=True,
+            ip=ip,
+        )
+        return {"ok": True, "user": user.to_public_dict(), "tenant": tenant.to_public_dict()}
+
+    @app.post("/studio/{tenant_id}/api/auth/logout")
+    def logout(tenant_id: str, request: Request, response: Response) -> dict[str, Any]:
+        _require_csrf(request)
+        user = _try_current_user(request)
+        response.delete_cookie(key=SESSION_COOKIE_NAME, path=SESSION_COOKIE_PATH)
+        aud.record(
+            actor=user.username if user else "anonymous",
+            role=user.role if user else "anonymous",
+            tenant_id=tenant_id.strip().lower(),
+            action="logout",
+            ok=True,
+            ip=_client_ip(request),
+        )
+        return {"ok": True}
+
+    @app.get("/studio/{tenant_id}/api/me")
+    def me(tenant_id: str, request: Request) -> dict[str, Any]:
+        user, tenant = _require_tenant_access(request, tenant_id)
+        return {"user": user.to_public_dict(), "tenant": tenant.to_public_dict()}
+
+    # ---------------- Tenant Workspace APIs ----------------
+
+    @app.get("/studio/{tenant_id}/api/kb/status")
+    def kb_status(tenant_id: str, request: Request) -> dict[str, Any]:
+        _, tenant = _require_tenant_access(request, tenant_id)
+        return get_kb_status(tenant)
+
+    @app.get("/studio/{tenant_id}/api/seeds")
+    def list_seeds(
+        tenant_id: str,
+        request: Request,
+        pillar: str = "",
+        xhs_column: str = "",
+        claim_status: str = "",
+        q: str = "",
+    ) -> dict[str, Any]:
+        _, tenant = _require_tenant_access(request, tenant_id)
+        return load_seeds(
+            tenant,
+            pillar=pillar,
+            xhs_column=xhs_column,
+            claim_status=claim_status,
+            q=q,
+        )
+
+    @app.post("/studio/{tenant_id}/api/seeds/{seed_id}/claim")
+    def update_seed_claim(
+        tenant_id: str,
+        seed_id: str,
+        body: ClaimRequest,
+        request: Request,
+    ) -> dict[str, Any]:
+        _require_csrf(request)
+        user, tenant = _require_tenant_access(request, tenant_id)
+        try:
+            updated = claim_seed(
+                tenant,
+                seed_id,
+                action=body.action,
+                actor=user.username,
+                display_name=user.display_name,
+                note=body.note,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+        aud.record(
+            actor=user.username,
+            role=user.role,
+            tenant_id=tenant.tenant_id,
+            action=f"seed_{body.action}",
+            target=seed_id,
+            ok=True,
+            ip=_client_ip(request),
+            note=body.note[:120],
+        )
+        return {"ok": True, "seed": updated}
+
+    @app.post("/studio/{tenant_id}/api/lint")
+    def run_lint(tenant_id: str, body: LintRequest, request: Request) -> dict[str, Any]:
+        _require_csrf(request)
+        _, tenant = _require_tenant_access(request, tenant_id)
+        linter = get_linter(tenant.linter_name)
+        facts_path = tenant.kb_dir / "01_brand_facts_verified.md"
+        facts_text = facts_path.read_text(encoding="utf-8", errors="replace") if facts_path.is_file() else ""
+        report = linter(body.text, source_text=body.source_text, verified_kb_text=facts_text)
+        return {"ok": True, "lint": report.to_dict()}
+
+    @app.post("/studio/{tenant_id}/api/run/{workflow}")
+    def run_workflow(
+        tenant_id: str,
+        workflow: str,
+        body: WorkflowRunRequest,
+        request: Request,
+    ) -> dict[str, Any]:
+        _require_csrf(request)
+        user, tenant = _require_tenant_access(request, tenant_id)
+        wf = workflow.strip().lower()
+        if wf not in ("angle", "draft", "qc", "interview"):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Unknown workflow: {workflow}")
+
+        try:
+            if wf == "angle":
+                res = engine.run_angle(
+                    tenant,
+                    source_text=body.source_text,
+                    target_pillar=body.target_pillar,
+                    target_column=body.target_column,
+                )
+            elif wf == "draft":
+                res = engine.run_draft(
+                    tenant,
+                    brief_text=body.brief_text,
+                    column=body.column,
+                    content_type=body.content_type,
+                    pages=body.pages,
+                    pillar=body.pillar,
+                )
+            elif wf == "qc":
+                res = engine.run_qc(
+                    tenant,
+                    draft_text=body.draft_text,
+                    review_gate=body.review_gate,
+                    content_type=body.content_type,
+                    source_context=body.source_context,
+                )
+            else:
+                res = engine.run_interview(
+                    tenant,
+                    interviewee_role=body.interviewee_role,
+                    topic=body.topic,
+                    target_column=body.target_column,
+                )
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+        except LLMError as exc:
+            aud.record(
+                actor=user.username,
+                role=user.role,
+                tenant_id=tenant.tenant_id,
+                action=f"workflow_{wf}",
+                ok=False,
+                ip=_client_ip(request),
+                note=str(exc)[:180],
+            )
+            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=f"模型调用失败：{exc}") from exc
+
+        aud.record(
+            actor=user.username,
+            role=user.role,
+            tenant_id=tenant.tenant_id,
+            action=f"workflow_{wf}",
+            target=res.final_verdict,
+            ok=True,
+            ip=_client_ip(request),
+            note=f"elapsed={res.elapsed_s}s rewrite={res.rewrite_attempted}",
+        )
+        return res.to_dict()
+
+    @app.get("/studio/{tenant_id}/api/export-external-pack")
+    def export_external_pack(tenant_id: str, request: Request) -> Response:
+        user, tenant = _require_tenant_access(request, tenant_id)
+        try:
+            zip_bytes, filename = build_external_brief_zip(tenant)
+        except ValueError as exc:
+            aud.record(
+                actor=user.username,
+                role=user.role,
+                tenant_id=tenant.tenant_id,
+                action="export_external_pack",
+                ok=False,
+                ip=_client_ip(request),
+                note=str(exc)[:180],
+            )
+            raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc)) from exc
+
+        aud.record(
+            actor=user.username,
+            role=user.role,
+            tenant_id=tenant.tenant_id,
+            action="export_external_pack",
+            target=filename,
+            ok=True,
+            ip=_client_ip(request),
+        )
+        return Response(
+            content=zip_bytes,
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": f"attachment; filename=\"{quote(filename)}\"",
+                "Cache-Control": "no-store",
+            },
+        )
+
+    return app
+
+
+app = create_app()

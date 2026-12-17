@@ -717,7 +717,23 @@ class AdaptiveBriefAdapter:
             if not sched["enabled"] and last_status != "failed":
                 last_status = "paused"
 
-            ed_hint = "（每月首周一小红书专题）" if sched["monthly_first_monday_edition"] else ""
+            editions_map = profile.get("editions") if isinstance(profile.get("editions"), dict) else {}
+            hint_parts: list[str] = []
+            if sched["monthly_first_monday_edition"]:
+                fm_key = sched["monthly_first_monday_edition"]
+                fm_cfg = editions_map.get(fm_key) if isinstance(editions_map.get(fm_key), dict) else {}
+                fm_label = str(fm_cfg.get("edition_title") or "小红书专题").strip()
+                hint_parts.append(f"每月首周一{fm_label}")
+            for rule in sched.get("nth_weekday_overrides") or []:
+                wd = int(rule.get("weekday", 0))
+                nth_list = [str(n) for n in (rule.get("nth") or [])]
+                ed_key = str(rule.get("edition") or "").strip()
+                ed_cfg = editions_map.get(ed_key) if isinstance(editions_map.get(ed_key), dict) else {}
+                ed_label = str(ed_cfg.get("edition_title") or ed_key).strip()
+                wd_cn = WEEKDAY_CN[wd] if 0 <= wd <= 6 else f"周{wd + 1}"
+                if nth_list and ed_label:
+                    hint_parts.append(f"第{'、'.join(nth_list)}周{wd_cn}{ed_label}")
+            ed_hint = f"（{'；'.join(hint_parts)}）" if hint_parts else ""
             sched_text = f"{_format_days_cn(sched['days_of_week'])} {sched['hour']:02d}:{sched['minute']:02d}{ed_hint}"
             delivery_cfg = profile.get("delivery") or {}
             pub_cfg = profile.get("public") if isinstance(profile.get("public"), dict) else {}
@@ -760,6 +776,7 @@ class AdaptiveBriefAdapter:
                         "minute": sched["minute"],
                         "days_of_week": sched["days_of_week"],
                         "monthly_first_monday_edition": sched["monthly_first_monday_edition"],
+                        "nth_weekday_overrides": sched.get("nth_weekday_overrides") or [],
                     },
                     last_status=last_status,
                     last_run_at=last_run_at,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 import json
 import sys
 from pathlib import Path
@@ -10,6 +11,7 @@ from typing import Any
 from .models import (
     BriefPackage,
     ConnectorStatus,
+    ContentSeed,
     Finding,
     MetricFact,
     TextFact,
@@ -172,6 +174,79 @@ SYNTHESIS_SCHEMA: dict[str, Any] = {
 }
 
 
+def _extract_taxonomy_config(profile: dict[str, Any]) -> dict[str, Any]:
+    """Extract opt-in structured taxonomy & content_seed config from ``profile.procedural.taxonomy``."""
+    procedural = profile.get("procedural") if isinstance(profile.get("procedural"), dict) else {}
+    raw = procedural.get("taxonomy") if isinstance(procedural.get("taxonomy"), dict) else {}
+    pillars = [str(p).strip() for p in (raw.get("pillars") or []) if str(p).strip()]
+    xhs_columns = [str(c).strip() for c in (raw.get("xhs_columns") or []) if str(c).strip()]
+    return {
+        "pillars": list(dict.fromkeys(pillars)),
+        "xhs_columns": list(dict.fromkeys(xhs_columns)),
+        "enable_content_seed": bool(raw.get("enable_content_seed", False)),
+        "enable_horizon": bool(raw.get("enable_horizon", False)),
+    }
+
+
+def _build_synthesis_schema(profile: dict[str, Any]) -> dict[str, Any]:
+    """Clone ``SYNTHESIS_SCHEMA`` and conditionally inject opt-in taxonomy / horizon / content_seed fields."""
+    schema = deepcopy(SYNTHESIS_SCHEMA)
+    tax = _extract_taxonomy_config(profile)
+    item_schema = schema["properties"]["findings"]["items"]
+    props = item_schema["properties"]
+    req = list(item_schema["required"])
+
+    if tax["pillars"]:
+        props["pillar"] = {
+            "type": "string",
+            "enum": tax["pillars"],
+            "description": f"内容归属支柱（必须严格从以下枚举中单选）：{' / '.join(tax['pillars'])}。",
+        }
+        req.append("pillar")
+
+    if tax["xhs_columns"]:
+        props["xhs_column"] = {
+            "type": "string",
+            "enum": tax["xhs_columns"],
+            "description": f"小红书归属栏目（必须严格从以下枚举中单选）：{' / '.join(tax['xhs_columns'])}。",
+        }
+        req.append("xhs_column")
+
+    if tax["enable_horizon"]:
+        props["horizon"] = {
+            "type": "string",
+            "description": "1句中长期趋势/影响周期判断（如『1–3 年长线影响：...』，严格不超过36字）。",
+        }
+        req.append("horizon")
+
+    if tax["enable_content_seed"]:
+        props["content_seed"] = {
+            "type": "object",
+            "description": "面向社媒内容团队的可落地选题种子（极致精炼，严格控字数）。",
+            "properties": {
+                "xhs_angle_title": {
+                    "type": "string",
+                    "description": "可直接用作小红书切口的标题方向（严格不超过24字）。",
+                },
+                "expansion_lines": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "2条核心展开抓手（每条严格不超过45字）。",
+                },
+                "compliance_pitfall": {
+                    "type": "string",
+                    "description": "1句具体合规/口径避坑提醒（严格不超过48字）。",
+                },
+            },
+            "required": ["xhs_angle_title", "expansion_lines", "compliance_pitfall"],
+            "additionalProperties": False,
+        }
+        req.append("content_seed")
+
+    item_schema["required"] = req
+    return schema
+
+
 def _format_facts_for_prompt(facts: list[TextFact], metrics: list[MetricFact]) -> str:
     blocks: list[str] = []
     if metrics:
@@ -191,10 +266,11 @@ def _format_facts_for_prompt(facts: list[TextFact], metrics: list[MetricFact]) -
         ]
         if f.metrics:
             meta_parts.append(f"metrics={json.dumps(f.metrics, ensure_ascii=False)}")
+        char_cap = 1600 if f.content_level in ("podcast_transcript_digest", "book_card") else 900
         lines = [
             f"[{f.fact_id}] {f.title} ({' | '.join(meta_parts)})",
             f"URL: {f.url}",
-            f"正文/摘要: {f.content[:900]}",
+            f"正文/摘要: {f.content[:char_cap]}",
         ]
         if f.comments:
             cmt_lines = []
@@ -282,6 +358,8 @@ def synthesize_brief(
     default_max = sum(s["max_items"] for s in sections_cfg) if sections_cfg else 3
     max_findings = int(procedural.get("max_findings", default_max))
     guidelines = list(procedural.get("guidelines") or [])
+    tax = _extract_taxonomy_config(profile)
+    active_schema = _build_synthesis_schema(profile)
 
     section_rule = ""
     if sections_cfg:
@@ -290,6 +368,19 @@ def synthesize_brief(
             f"8. **严格分栏与单栏上限**：每条洞察的 `section` 必须严格填写以下分栏名之一，且每栏不超过上限（无优质新素材时宁缺毋滥，不要凑数）：{sec_desc}。\n"
         )
 
+    taxonomy_rule = ""
+    tax_parts: list[str] = []
+    if tax["pillars"]:
+        tax_parts.append(f"`pillar` 严格单选：{' / '.join(tax['pillars'])}")
+    if tax["xhs_columns"]:
+        tax_parts.append(f"`xhs_column` 严格单选：{' / '.join(tax['xhs_columns'])}")
+    if tax["enable_horizon"]:
+        tax_parts.append("`horizon` 写清时间周期影响（≤36字）")
+    if tax["enable_content_seed"]:
+        tax_parts.append("`content_seed` 给1句小红书切口标题（≤24字）、2条展开抓手（每条≤45字）和1句具体合规避坑提醒（≤48字）")
+    if tax_parts:
+        taxonomy_rule = f"9. **结构化归类与选题种子**：{'；'.join(tax_parts)}。\n"
+
     instructions = (
         "你是顶级营销传播公司的策略情报主编。你的读者是公司 GM、策略总监及客户高层，他们每天只有 60 秒扫读邮件，极度反感冗长段落和空洞套话。\n"
         "请严格依据【项目上下文】、【当前生效指导准则】、【历史去重切片】与【事实池】，交付高信息密度、极易扫读的分栏情报简报。\n"
@@ -297,11 +388,12 @@ def synthesize_brief(
         "1. **从洞察来源本身出发叙事**：先交代来源品牌/播客/人群发生了什么，再单列『对目标品牌的启示』——不要把整条写成『我方 vs 竞品』对比。\n"
         "2. **单条极致压缩**：`what_happened` 只给 1-2 条极简短句（每条 ≤44 字），`highlight_mechanism` ≤55 字，`brand_relevance` ≤68 字，让每条在邮件里 15 秒可读完。\n"
         "3. **克制配图**：仅对本期最有真实数字对比或强结构价值的 **1-2 条头条**配 `bar_chart` / `comparison_matrix` / `timeline_steps`，其余条将 `visual.kind` 设为 `none`；**绝不编造任何不存在于事实池的数字**！\n"
-        "4. **严格引用 fact_id**：每条判断必须绑定真实存在的 fact_id，并为每个引用来源写 1 句核心摘录（`source_takeaways`）。来自播客 Shownotes 的洞察须写清节目名与核心观点。\n"
+        "4. **严格引用 fact_id**：每条判断必须绑定真实存在的 fact_id，并为每个引用来源写 1 句核心摘录（`source_takeaways`）。来自播客 Shownotes、播客全文精炼或书单的洞察须写清节目/书名与核心观点。\n"
         "5. **严格避开历史已报旧话题**，除非有实质新增维度或数据。\n"
         f"6. 产出总数严格不超过 {max_findings} 条。\n"
         "7. 不泄露未公开内部报价、预算或未确认内部名单；前台字段不出现 API、token、爬虫、连接器等技术词汇。\n"
         + section_rule
+        + taxonomy_rule
     )
 
     prompt_sections = [
@@ -332,18 +424,27 @@ def synthesize_brief(
     )
     prompt = "\n\n".join(prompt_sections)
 
+    if tax["enable_content_seed"] and max_findings >= 4:
+        max_out_tokens = 12288
+    elif max_findings >= 4:
+        max_out_tokens = 6144
+    else:
+        max_out_tokens = 5120
+
     raw_obj, llm_meta = dmx_llm.call_json(
         prompt,
-        SYNTHESIS_SCHEMA,
+        active_schema,
         schema_name="adaptive_brief_synthesis_v3",
         instructions=instructions,
         web_search=False,
         reasoning_effort="low",
-        max_output_tokens=6144 if max_findings >= 4 else 5120,
+        max_output_tokens=max_out_tokens,
         timeout=180,
     )
 
     valid_ids = {f.fact_id for f in text_facts}
+    valid_pillars = set(tax["pillars"])
+    valid_columns = set(tax["xhs_columns"])
     section_caps = {s["name"]: s["max_items"] for s in sections_cfg}
     section_order = [s["name"] for s in sections_cfg]
     section_counts: dict[str, int] = {}
@@ -370,6 +471,22 @@ def synthesize_brief(
         bullets = [str(b).strip() for b in (item.get("what_happened") or []) if str(b).strip()][:3]
         mechanism = str(item.get("highlight_mechanism") or "").strip()
         summary_line = "；".join(bullets[:2]) + (f"（机制：{mechanism}）" if mechanism else "")
+
+        raw_pillar = str(item.get("pillar") or "").strip()
+        pillar = raw_pillar if (not valid_pillars or raw_pillar in valid_pillars) else ""
+        if not valid_pillars:
+            pillar = ""
+
+        raw_col = str(item.get("xhs_column") or "").strip()
+        xhs_column = raw_col if (not valid_columns or raw_col in valid_columns) else ""
+        if not valid_columns:
+            xhs_column = ""
+
+        horizon = str(item.get("horizon") or "").strip() if tax["enable_horizon"] else ""
+        seed = ContentSeed.from_dict(item.get("content_seed")) if tax["enable_content_seed"] else None
+        if seed is not None:
+            seed.expansion_lines = seed.expansion_lines[:3]
+
         grounded_findings.append(
             Finding(
                 finding_id=f"finding-{len(grounded_findings) + 1}",
@@ -387,6 +504,10 @@ def synthesize_brief(
                 delta_note=str(item.get("delta_note") or "").strip(),
                 judgment=summary_line,
                 section=sec_name,
+                pillar=pillar,
+                xhs_column=xhs_column,
+                horizon=horizon,
+                content_seed=seed,
             )
         )
 

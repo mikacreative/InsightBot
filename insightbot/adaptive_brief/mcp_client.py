@@ -24,7 +24,7 @@ from .models import ConnectorStatus, MetricFact, TextFact
 
 DEFAULT_MCP_URL = "https://mika.wang/social-fetch-mcp/mcp"
 DEFAULT_MCP_TOKEN_ENV = "SOCIAL_FETCH_MCP_TOKEN"
-LOCAL_ONLY_CONNECTORS: frozenset[str] = frozenset({"web_search", "rss", "qiangua"})
+LOCAL_ONLY_CONNECTORS: frozenset[str] = frozenset({"web_search", "rss", "qiangua", "xiaoyuzhou_podcast", "book_pool"})
 
 _TIME_FILTER_DAYS: dict[str, int] = {
     "ONE_DAY": 1,

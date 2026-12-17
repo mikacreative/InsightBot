@@ -38,6 +38,22 @@ class TextFact:
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> "TextFact":
+        return cls(
+            fact_id=str(raw.get("fact_id") or ""),
+            connector=str(raw.get("connector") or ""),
+            source_name=str(raw.get("source_name") or ""),
+            title=str(raw.get("title") or ""),
+            content=str(raw.get("content") or ""),
+            content_level=str(raw.get("content_level") or ""),
+            url=str(raw.get("url") or ""),
+            published_at=str(raw.get("published_at") or ""),
+            query=str(raw.get("query") or ""),
+            metrics=dict(raw.get("metrics") or {}) if isinstance(raw.get("metrics"), dict) else {},
+            comments=list(raw.get("comments") or []) if isinstance(raw.get("comments"), list) else [],
+        )
+
 
 @dataclass
 class MetricFact:
@@ -85,6 +101,52 @@ class VisualSpec:
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any] | None) -> "VisualSpec | None":
+        if not isinstance(raw, dict):
+            return None
+        kind = str(raw.get("kind") or "").strip()
+        title = str(raw.get("title") or "").strip()
+        if not kind or kind == "none" or not title:
+            return None
+        return cls(
+            kind=kind,
+            title=title,
+            subtitle=str(raw.get("subtitle") or ""),
+            unit=str(raw.get("unit") or ""),
+            bars=list(raw.get("bars") or []) if isinstance(raw.get("bars"), list) else [],
+            columns=[str(c) for c in (raw.get("columns") or [])],
+            rows=[[str(cell) for cell in r] for r in (raw.get("rows") or []) if isinstance(r, list)],
+            steps=list(raw.get("steps") or []) if isinstance(raw.get("steps"), list) else [],
+        )
+
+
+@dataclass
+class ContentSeed:
+    """Opt-in structured social content seed attached to a Finding."""
+
+    xhs_angle_title: str
+    expansion_lines: list[str] = field(default_factory=list)
+    compliance_pitfall: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any] | None) -> "ContentSeed | None":
+        if not isinstance(raw, dict):
+            return None
+        title = str(raw.get("xhs_angle_title") or "").strip()
+        lines = [str(line).strip() for line in (raw.get("expansion_lines") or []) if str(line).strip()]
+        pitfall = str(raw.get("compliance_pitfall") or "").strip()
+        if not (title or lines or pitfall):
+            return None
+        return cls(
+            xhs_angle_title=title,
+            expansion_lines=lines,
+            compliance_pitfall=pitfall,
+        )
+
 
 @dataclass
 class Finding:
@@ -104,10 +166,49 @@ class Finding:
     # Backward-compatible convenience field for episodic summaries
     judgment: str = ""
     section: str = ""
+    pillar: str = ""
+    xhs_column: str = ""
+    horizon: str = ""
+    content_seed: ContentSeed | None = None
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
         return d
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> "Finding":
+        raw_takeaways = raw.get("source_takeaways")
+        if isinstance(raw_takeaways, dict):
+            takeaways = {str(k): str(v) for k, v in raw_takeaways.items()}
+        elif isinstance(raw_takeaways, list):
+            takeaways = {
+                str(item.get("fact_id")): str(item.get("one_liner") or "")
+                for item in raw_takeaways
+                if isinstance(item, dict) and item.get("fact_id")
+            }
+        else:
+            takeaways = {}
+        return cls(
+            finding_id=str(raw.get("finding_id") or ""),
+            source_subject=str(raw.get("source_subject") or ""),
+            headline=str(raw.get("headline") or ""),
+            claim_type=str(raw.get("claim_type") or "trend"),
+            what_happened=[str(b) for b in (raw.get("what_happened") or []) if str(b).strip()],
+            highlight_mechanism=str(raw.get("highlight_mechanism") or ""),
+            brand_relevance=str(raw.get("brand_relevance") or ""),
+            boundary=str(raw.get("boundary") or ""),
+            discussion_question=str(raw.get("discussion_question") or ""),
+            fact_ids=[str(fid) for fid in (raw.get("fact_ids") or []) if str(fid).strip()],
+            source_takeaways=takeaways,
+            visual=VisualSpec.from_dict(raw.get("visual")),
+            delta_note=str(raw.get("delta_note") or ""),
+            judgment=str(raw.get("judgment") or ""),
+            section=str(raw.get("section") or ""),
+            pillar=str(raw.get("pillar") or ""),
+            xhs_column=str(raw.get("xhs_column") or ""),
+            horizon=str(raw.get("horizon") or ""),
+            content_seed=ContentSeed.from_dict(raw.get("content_seed")),
+        )
 
 
 @dataclass
@@ -133,6 +234,7 @@ class BriefPackage:
     evidence_token: str = ""
     edition: str = ""
     edition_title: str = ""
+    archive_url: str = ""
 
     def fact_map(self) -> dict[str, TextFact]:
         return {f.fact_id: f for f in self.text_facts}
@@ -160,7 +262,63 @@ class BriefPackage:
             "evidence_token": self.evidence_token,
             "edition": self.edition,
             "edition_title": self.edition_title,
+            "archive_url": self.archive_url,
         }
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> "BriefPackage":
+        findings = [Finding.from_dict(f) for f in (raw.get("findings") or []) if isinstance(f, dict)]
+        text_facts = [TextFact.from_dict(f) for f in (raw.get("text_facts") or []) if isinstance(f, dict)]
+        metric_facts = [
+            MetricFact(
+                metric_id=str(m.get("metric_id") or ""),
+                connector=str(m.get("connector") or ""),
+                title=str(m.get("title") or ""),
+                window=str(m.get("window") or ""),
+                methodology=str(m.get("methodology") or ""),
+                columns=[str(c) for c in (m.get("columns") or [])],
+                rows=[dict(r) for r in (m.get("rows") or []) if isinstance(r, dict)],
+            )
+            for m in (raw.get("metric_facts") or [])
+            if isinstance(m, dict)
+        ]
+        connector_statuses = [
+            ConnectorStatus(
+                connector=str(c.get("connector") or ""),
+                status=str(c.get("status") or ""),
+                facts_count=int(c.get("facts_count") or 0),
+                metrics_count=int(c.get("metrics_count") or 0),
+                api_calls=int(c.get("api_calls") or 0),
+                est_cost_rmb=float(c.get("est_cost_rmb") or 0.0),
+                note=str(c.get("note") or ""),
+            )
+            for c in (raw.get("connector_statuses") or [])
+            if isinstance(c, dict)
+        ]
+        return cls(
+            project_id=str(raw.get("project_id") or ""),
+            display_name=str(raw.get("display_name") or ""),
+            issue_id=str(raw.get("issue_id") or ""),
+            round_label=str(raw.get("round_label") or ""),
+            generated_at=str(raw.get("generated_at") or ""),
+            window_label=str(raw.get("window_label") or ""),
+            scope_line=str(raw.get("scope_line") or ""),
+            profile_rev=str(raw.get("profile_rev") or ""),
+            adjustment_banner=str(raw.get("adjustment_banner") or ""),
+            executive_summary=str(raw.get("executive_summary") or ""),
+            delta_vs_previous=str(raw.get("delta_vs_previous") or ""),
+            findings=findings,
+            text_facts=text_facts,
+            metric_facts=metric_facts,
+            connector_statuses=connector_statuses,
+            active_guidelines=[dict(g) for g in (raw.get("active_guidelines") or []) if isinstance(g, dict)],
+            llm_meta=dict(raw.get("llm_meta") or {}) if isinstance(raw.get("llm_meta"), dict) else {},
+            evidence_url=str(raw.get("evidence_url") or ""),
+            evidence_token=str(raw.get("evidence_token") or ""),
+            edition=str(raw.get("edition") or ""),
+            edition_title=str(raw.get("edition_title") or ""),
+            archive_url=str(raw.get("archive_url") or ""),
+        )
 
 
 @dataclass
@@ -265,6 +423,8 @@ def load_memory(pdir: Path) -> dict[str, Any]:
             "pending_feedback": [],
             "pending_adjustment_banner": "",
             "processed_reply_ids": [],
+            "used_pool_ids": [],
+            "seed_claims": {},
         }
     data = json.loads(path.read_text(encoding="utf-8"))
     data.setdefault("episodes", [])
@@ -273,6 +433,8 @@ def load_memory(pdir: Path) -> dict[str, Any]:
     data.setdefault("pending_feedback", [])
     data.setdefault("pending_adjustment_banner", "")
     data.setdefault("processed_reply_ids", [])
+    data.setdefault("used_pool_ids", [])
+    data.setdefault("seed_claims", {})
     return data
 
 
@@ -285,9 +447,66 @@ def save_memory(pdir: Path, memory: dict[str, Any]) -> Path:
     return path
 
 
+@dataclass
+class ScheduleConfig:
+    """Normalized schedule specification for zero-sudo dispatch and Control Tower UI."""
+
+    enabled: bool = True
+    hour: int = 10
+    minute: int = 30
+    days_of_week: list[int] = field(default_factory=list)
+    default_edition: str = ""
+    monthly_first_monday_edition: str = ""
+    nth_weekday_overrides: list[dict[str, Any]] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def weekday_occurrence_in_month(day: dt.date) -> int:
+    """Return the 1-based occurrence index (1..5) of ``day.weekday()`` within its calendar month."""
+    return (day.day - 1) // 7 + 1
+
+
 def is_first_monday(day: dt.date) -> bool:
     """Return True when ``day`` is the first Monday of its calendar month."""
     return day.weekday() == 0 and 1 <= day.day <= 7
+
+
+def _normalize_nth_weekday_overrides(raw: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        edition = str(item.get("edition") or "").strip()
+        if not edition:
+            continue
+        try:
+            weekday = int(item.get("weekday"))
+        except (TypeError, ValueError):
+            continue
+        if not (0 <= weekday <= 6):
+            continue
+        raw_nth = item.get("nth")
+        nth_vals: list[int] = []
+        if isinstance(raw_nth, int):
+            if 1 <= raw_nth <= 5:
+                nth_vals = [raw_nth]
+        elif isinstance(raw_nth, list):
+            for n in raw_nth:
+                try:
+                    n_int = int(n)
+                    if 1 <= n_int <= 5 and n_int not in nth_vals:
+                        nth_vals.append(n_int)
+                except (TypeError, ValueError):
+                    continue
+            nth_vals.sort()
+        if not nth_vals:
+            continue
+        out.append({"weekday": weekday, "nth": nth_vals, "edition": edition})
+    return out
 
 
 def parse_schedule_config(profile: dict[str, Any]) -> dict[str, Any]:
@@ -313,14 +532,17 @@ def parse_schedule_config(profile: dict[str, Any]) -> dict[str, Any]:
             except (TypeError, ValueError):
                 continue
         days.sort()
-    return {
-        "enabled": enabled,
-        "hour": hour,
-        "minute": minute,
-        "days_of_week": days,
-        "default_edition": str(sched.get("default_edition") or profile.get("default_edition") or "").strip(),
-        "monthly_first_monday_edition": str(sched.get("monthly_first_monday_edition") or "").strip(),
-    }
+    nth_overrides = _normalize_nth_weekday_overrides(sched.get("nth_weekday_overrides"))
+    cfg = ScheduleConfig(
+        enabled=enabled,
+        hour=hour,
+        minute=minute,
+        days_of_week=days,
+        default_edition=str(sched.get("default_edition") or profile.get("default_edition") or "").strip(),
+        monthly_first_monday_edition=str(sched.get("monthly_first_monday_edition") or "").strip(),
+        nth_weekday_overrides=nth_overrides,
+    )
+    return cfg.to_dict()
 
 
 def is_schedule_due(
@@ -354,7 +576,7 @@ def compute_next_run(
     cfg = parse_schedule_config(profile)
     if not cfg["enabled"]:
         return ""
-    for offset in range(0, 15):
+    for offset in range(0, 35):
         cand_date = cur.date() + dt.timedelta(days=offset)
         if offset == 0 and already_ran_today:
             continue
@@ -372,11 +594,12 @@ def compute_next_run(
 def select_scheduled_edition(profile: dict[str, Any], today: dt.date | None = None) -> str:
     """Pick the active edition for ``today`` according to ``profile.schedule`` rules.
 
-    Supported ``profile.schedule`` keys:
-      - ``default_edition``: fallback edition (defaults to ``profile.default_edition`` or ``"daily"`` if defined).
-      - ``monthly_first_monday_edition``: overrides default on the 1st Monday of each month.
-      - ``monthly_day_overrides``: mapping ``{day_of_month: edition_name}``.
-      - ``weekday_overrides``: mapping ``{weekday_0_mon_6_sun: edition_name}``.
+    Priority:
+      1. ``monthly_day_overrides``: mapping ``{day_of_month: edition_name}``.
+      2. ``monthly_first_monday_edition``: overrides default on the 1st Monday of each month.
+      3. ``nth_weekday_overrides``: list of ``{weekday: 0..6, nth: [1..5], edition: str}``.
+      4. ``weekday_overrides``: mapping ``{weekday_0_mon_6_sun: edition_name}``.
+      5. ``default_edition`` / ``"daily"``.
     """
     day = today or dt.datetime.now(TZ).date()
     editions = profile.get("editions") if isinstance(profile.get("editions"), dict) else {}
@@ -394,6 +617,14 @@ def select_scheduled_edition(profile: dict[str, Any], today: dt.date | None = No
     first_mon_ed = str(sched.get("monthly_first_monday_edition") or "").strip()
     if first_mon_ed and is_first_monday(day):
         return first_mon_ed
+
+    nth_rules = _normalize_nth_weekday_overrides(sched.get("nth_weekday_overrides"))
+    if nth_rules:
+        occ = weekday_occurrence_in_month(day)
+        wd = day.weekday()
+        for rule in nth_rules:
+            if rule["weekday"] == wd and occ in rule["nth"]:
+                return rule["edition"]
 
     weekday_map = sched.get("weekday_overrides")
     if isinstance(weekday_map, dict):
@@ -474,15 +705,17 @@ def resolve_edition_profile(
 
     # 3. Delivery overrides (subject_prefix, window_label, cc, etc.)
     delivery_cfg = eff.setdefault("delivery", {})
-    for key in ("subject_prefix", "window_label", "publish_readonly_web", "recipient", "cc"):
+    for key in ("subject_prefix", "window_label", "publish_readonly_web", "publish_archive", "recipient", "cc"):
         if key in ed_cfg and ed_cfg[key] is not None:
             delivery_cfg[key] = ed_cfg[key]
     if isinstance(ed_cfg.get("delivery"), dict):
         delivery_cfg.update(ed_cfg["delivery"])
 
-    # 4. Procedural overrides (e.g. max_findings)
+    # 4. Procedural overrides (e.g. max_findings, taxonomy)
     if ed_cfg.get("max_findings") is not None:
         eff.setdefault("procedural", {})["max_findings"] = max(1, min(8, int(ed_cfg["max_findings"])))
+    if isinstance(ed_cfg.get("taxonomy"), dict):
+        eff.setdefault("procedural", {}).setdefault("taxonomy", {}).update(ed_cfg["taxonomy"])
 
     edition_title = str(
         ed_cfg.get("edition_title")

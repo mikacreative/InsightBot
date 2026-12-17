@@ -11,8 +11,10 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from .adhoc import DEFAULT_ADHOC_CONNECTORS, list_connectors_status, run_adhoc
+from .archive import rebuild_archive_and_exports
 from .connectors import collect_all
 from .delivery import (
+    build_public_url,
     poll_imap_replies,
     process_feedback,
     publish_evidence_page,
@@ -74,6 +76,28 @@ def run_issue(
     for ep in episodes[-3:]:
         exclude_urls.update(ep.get("cited_urls") or [])
 
+    # Hydrate local per-project paths & full-history pool dedup on the in-memory effective profile
+    conns_cfg = profile.get("connectors") if isinstance(profile.get("connectors"), dict) else {}
+    if isinstance(conns_cfg.get("book_pool"), dict):
+        bp_cfg = conns_cfg["book_pool"]
+        bp_cfg.setdefault("project_dir", str(pdir))
+        raw_cards_path = str(bp_cfg.get("cards_path") or "").strip()
+        if raw_cards_path and not Path(raw_cards_path).expanduser().is_absolute():
+            bp_cfg["cards_path"] = str(pdir / raw_cards_path)
+        elif not raw_cards_path:
+            bp_cfg["cards_path"] = str(pdir / "book_cards.yaml")
+        bp_cfg.setdefault("used_pool_ids", list(memory.get("used_pool_ids") or []))
+    if isinstance(conns_cfg.get("xiaoyuzhou_podcast"), dict):
+        pod_cfg = conns_cfg["xiaoyuzhou_podcast"]
+        raw_src_file = str(pod_cfg.get("sources_file") or "").strip()
+        if raw_src_file and not Path(raw_src_file).expanduser().is_absolute():
+            pod_cfg["sources_file"] = str(pdir / raw_src_file)
+        elif not raw_src_file and not pod_cfg.get("sources") and (pdir / "podcast_sources.yaml").is_file():
+            pod_cfg["sources_file"] = str(pdir / "podcast_sources.yaml")
+        tax_pillars = ((profile.get("procedural") or {}).get("taxonomy") or {}).get("pillars")
+        if not pod_cfg.get("pillars") and isinstance(tax_pillars, list) and tax_pillars:
+            pod_cfg["pillars"] = list(tax_pillars)
+
     collection_cfg = profile.get("collection") or {}
     effective_mode = str(collection_mode or collection_cfg.get("mode") or "local").strip().lower()
     if effective_mode == "mcp":
@@ -97,6 +121,13 @@ def run_issue(
         edition_title=edition_title,
         edition_focus=edition_focus,
     )
+
+    publish_archive_enabled = bool(delivery_cfg.get("publish_archive", False))
+    if publish_web and publish_archive_enabled:
+        try:
+            brief.archive_url = build_public_url(f"briefs/{project_id}-archive.html")
+        except Exception:
+            brief.archive_url = ""
 
     # Render back-layer read-only evidence page and publish
     evidence_html = render_evidence_html(brief)
@@ -154,6 +185,17 @@ def run_issue(
     )
 
     ep = record_episode(pdir, brief, message_id=msg_id, subject=subject)
+
+    archive_res: dict[str, Any] | None = None
+    if publish_archive_enabled:
+        archive_res = rebuild_archive_and_exports(
+            pdir,
+            publish_web=publish_web,
+            archive_url=brief.archive_url,
+        )
+        if archive_res.get("archive_url"):
+            brief.archive_url = archive_res["archive_url"]
+
     return {
         "issue_id": issue_id,
         "edition": resolved_edition,
@@ -165,6 +207,7 @@ def run_issue(
         "email_sent": send_email,
         "message_id": msg_id,
         "evidence_url": brief.evidence_url,
+        "archive_url": brief.archive_url,
         "local_dir": str(out_dir),
         "findings_count": len(brief.findings),
         "finding_headlines": [f.headline for f in brief.findings],
@@ -174,6 +217,7 @@ def run_issue(
         "llm_meta": brief.llm_meta,
         "adjustment_banner": adjustment_banner,
         "poll_summary": poll_summary,
+        "archive": archive_res,
         "episode": ep.to_dict(),
     }
 
@@ -220,6 +264,15 @@ def main(argv: list[str] | None = None) -> int:
     p_poll = sub.add_parser("poll-feedback", help="Poll IMAP inbox for email replies")
     p_poll.add_argument("--project", required=True)
     p_poll.add_argument("--lookback-days", type=int, default=14)
+
+    p_claims = sub.add_parser(
+        "poll-claims",
+        help="Lightweight zero-LLM IMAP poll for seed claim/unclaim replies + immediate archive/seeds refresh",
+    )
+    p_claims.add_argument("--project", required=True)
+    p_claims.add_argument("--lookback-days", type=int, default=14)
+    p_claims.add_argument("--no-publish", action="store_true", help="Rebuild local exports without static HTML publish")
+    p_claims.add_argument("--state-root", default=None, help="Override adaptive projects directory")
 
     p_fb = sub.add_parser("apply-feedback", help="Feed a reply text directly into the feedback reconciler")
     p_fb.add_argument("--project", required=True)
@@ -318,6 +371,17 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.cmd == "poll-feedback":
         res = poll_imap_replies(project_dir(args.project), lookback_days=args.lookback_days)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+    if args.cmd == "poll-claims":
+        from .runner import poll_claims_for_project
+
+        res = poll_claims_for_project(
+            args.project,
+            state_root=Path(args.state_root).expanduser() if args.state_root else None,
+            lookback_days=args.lookback_days,
+            publish_web=not args.no_publish,
+        )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
     if args.cmd == "apply-feedback":

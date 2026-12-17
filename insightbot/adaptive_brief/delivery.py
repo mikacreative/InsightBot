@@ -76,39 +76,56 @@ def _load_status_push_cfg() -> dict[str, str]:
     return cfg
 
 
-def publish_evidence_page(
-    html_str: str,
-    token: str | None = None,
-    *,
-    verify_public_url: bool = True,
-) -> tuple[str, str]:
-    """Atomically publish self-contained read-only HTML via local disk or SSH to Tencent Cloud Nginx."""
-    cfg = _load_status_push_cfg()
-    tok = token or secrets.token_urlsafe(12)
-    filename = f"{tok}.html"
+def build_public_url(rel_path: str, *, cfg: dict[str, str] | None = None) -> str:
+    """Resolve the public HTTPS URL for a published static file relative to the push root."""
+    resolved = cfg if cfg is not None else _load_status_push_cfg()
+    public_origin = resolved.get("BRIEF_PUBLIC_ORIGIN", DEFAULT_PUBLIC_ORIGIN).rstrip("/")
+    push_path = resolved.get("STATUS_PUSH_PATH", "").strip().rstrip("/")
+    if push_path:
+        base_url = f"{public_origin}/{push_path.lstrip('/')}"
+    elif resolved.get("STATUS_PUSH_URL"):
+        base_url = resolved["STATUS_PUSH_URL"].rstrip("/").replace("http://111.229.166.6", public_origin)
+    else:
+        raise RuntimeError(f"Missing STATUS_PUSH_PATH or STATUS_PUSH_URL in {STATUS_PUSH_ENV}")
+    return f"{base_url}/{rel_path.lstrip('/')}"
 
-    mode = cfg.get("STATUS_PUSH_MODE", "").strip().lower()
-    local_dir_raw = cfg.get("STATUS_PUSH_LOCAL_DIR", "").strip()
-    use_local = mode == "local" or (bool(local_dir_raw) and not cfg.get("STATUS_PUSH_SSH_HOST"))
+
+def _atomic_publish_file(
+    content_bytes: bytes,
+    rel_path: str,
+    *,
+    cfg: dict[str, str] | None = None,
+    verify_public_url: bool = True,
+) -> str:
+    """Atomically publish bytes to ``<root>/<rel_path>`` via local disk or SSH and return public URL."""
+    resolved = cfg if cfg is not None else _load_status_push_cfg()
+    clean_rel = rel_path.lstrip("/")
+    rel_parent = str(Path(clean_rel).parent)
+    filename = Path(clean_rel).name
+
+    mode = resolved.get("STATUS_PUSH_MODE", "").strip().lower()
+    local_dir_raw = resolved.get("STATUS_PUSH_LOCAL_DIR", "").strip()
+    use_local = mode == "local" or (bool(local_dir_raw) and not resolved.get("STATUS_PUSH_SSH_HOST"))
 
     if use_local:
-        base_local = local_dir_raw or cfg.get("STATUS_PUSH_REMOTE_DIR", "").strip()
+        base_local = local_dir_raw or resolved.get("STATUS_PUSH_REMOTE_DIR", "").strip()
         if not base_local:
             raise RuntimeError(f"Missing STATUS_PUSH_LOCAL_DIR in {STATUS_PUSH_ENV} or environment")
-        target_dir = Path(base_local).expanduser() / "briefs"
+        target_dir = Path(base_local).expanduser() / ("" if rel_parent == "." else rel_parent)
         target_dir.mkdir(parents=True, exist_ok=True)
         tmp_path = target_dir / f"{filename}.tmp"
         final_path = target_dir / filename
-        tmp_path.write_bytes(html_str.encode("utf-8"))
+        tmp_path.write_bytes(content_bytes)
         os.chmod(tmp_path, 0o644)
         os.replace(tmp_path, final_path)
     else:
         for req in ("STATUS_PUSH_SSH_HOST", "STATUS_PUSH_SSH_KEY", "STATUS_PUSH_REMOTE_DIR", "STATUS_PUSH_URL"):
-            if not cfg.get(req):
+            if not resolved.get(req):
                 raise RuntimeError(f"Missing {req} in {STATUS_PUSH_ENV}")
 
-        remote_dir = cfg["STATUS_PUSH_REMOTE_DIR"].rstrip("/") + "/briefs"
-        b64_html = base64.b64encode(html_str.encode("utf-8")).decode("ascii")
+        remote_base = resolved["STATUS_PUSH_REMOTE_DIR"].rstrip("/")
+        remote_dir = f"{remote_base}/{rel_parent}" if rel_parent and rel_parent != "." else remote_base
+        b64_bytes = base64.b64encode(content_bytes).decode("ascii")
         remote_script = (
             "python3 -c \"\n"
             "import base64, json, os, sys, pathlib\n"
@@ -116,41 +133,64 @@ def publish_evidence_page(
             "root = pathlib.Path(d['dir'])\n"
             "root.mkdir(parents=True, exist_ok=True)\n"
             "tmp = root / (d['name'] + '.tmp')\n"
-            "tmp.write_bytes(base64.b64decode(d['html']))\n"
+            "tmp.write_bytes(base64.b64decode(d['data']))\n"
+            "os.chmod(tmp, 0o644)\n"
             "os.replace(tmp, root / d['name'])\n"
             "\""
         )
-        payload = json.dumps({"dir": remote_dir, "name": filename, "html": b64_html})
+        payload = json.dumps({"dir": remote_dir, "name": filename, "data": b64_bytes})
         cmd = [
             "/usr/bin/ssh",
             "-o", "BatchMode=yes",
             "-o", "IdentitiesOnly=yes",
             "-o", "ConnectTimeout=12",
             "-o", "StrictHostKeyChecking=yes",
-            "-i", cfg["STATUS_PUSH_SSH_KEY"],
-            cfg["STATUS_PUSH_SSH_HOST"],
+            "-i", resolved["STATUS_PUSH_SSH_KEY"],
+            resolved["STATUS_PUSH_SSH_HOST"],
             remote_script,
         ]
         res = subprocess.run(cmd, input=payload, capture_output=True, text=True, timeout=30)
         if res.returncode != 0:
             raise RuntimeError(f"Static publish failed (exit={res.returncode}): {(res.stderr or '')[:200]}")
 
-    public_origin = cfg.get("BRIEF_PUBLIC_ORIGIN", DEFAULT_PUBLIC_ORIGIN).rstrip("/")
-    push_path = cfg.get("STATUS_PUSH_PATH", "").strip().rstrip("/")
-    if push_path:
-        base_url = f"{public_origin}/{push_path.lstrip('/')}"
-    elif cfg.get("STATUS_PUSH_URL"):
-        base_url = cfg["STATUS_PUSH_URL"].rstrip("/").replace("http://111.229.166.6", public_origin)
-    else:
-        raise RuntimeError(f"Missing STATUS_PUSH_PATH or STATUS_PUSH_URL in {STATUS_PUSH_ENV}")
-    public_url = f"{base_url}/briefs/{filename}"
-
+    public_url = build_public_url(clean_rel, cfg=resolved)
     if verify_public_url:
         req = urllib.request.Request(public_url, method="HEAD")
         with urllib.request.urlopen(req, timeout=15) as resp:
             if resp.status != 200:
                 raise RuntimeError(f"Published URL check returned HTTP {resp.status}: {public_url}")
+    return public_url
+
+
+def publish_evidence_page(
+    html_str: str,
+    token: str | None = None,
+    *,
+    verify_public_url: bool = True,
+) -> tuple[str, str]:
+    """Atomically publish self-contained read-only HTML via local disk or SSH to Tencent Cloud Nginx."""
+    tok = token or secrets.token_urlsafe(12)
+    public_url = _atomic_publish_file(
+        html_str.encode("utf-8"),
+        f"briefs/{tok}.html",
+        verify_public_url=verify_public_url,
+    )
     return public_url, tok
+
+
+def publish_archive_page(
+    html_str: str,
+    project_id: str,
+    *,
+    verify_public_url: bool = True,
+) -> str:
+    """Atomically publish `<project_id>-archive.html` under `briefs/`."""
+    safe_pid = re.sub(r"[^a-zA-Z0-9._-]", "_", str(project_id or "project").strip()) or "project"
+    return _atomic_publish_file(
+        html_str.encode("utf-8"),
+        f"briefs/{safe_pid}-archive.html",
+        verify_public_url=verify_public_url,
+    )
 
 
 def _infer_msgid_domain(user_addr: str, override: str = "") -> str:
@@ -357,6 +397,19 @@ def record_episode(
     )
     memory["episodes"].append(ep.to_dict())
     memory["pending_adjustment_banner"] = ""
+
+    # Track full-history book_pool usage (cleanly resetting when a cycle completes)
+    pool_facts = [tf for tf in brief.text_facts if tf.connector == "book_pool" and (tf.metrics or {}).get("book_id")]
+    if pool_facts:
+        used_pool = list(memory.get("used_pool_ids") or [])
+        if any(bool((tf.metrics or {}).get("cycle_reset")) for tf in pool_facts):
+            used_pool = []
+        for tf in pool_facts:
+            bid = str((tf.metrics or {}).get("book_id") or "").strip()
+            if bid and bid not in used_pool:
+                used_pool.append(bid)
+        memory["used_pool_ids"] = used_pool
+
     save_memory(pdir, memory)
     return ep
 
@@ -456,6 +509,59 @@ def _decode_mime_header(raw: Any) -> str:
     return "".join(parts)
 
 
+CLAIM_CMD_RE = re.compile(r"^(?:认领|claim)\s*[#＃]?(\d+)(?:\s*[:：\-—]?\s*(.*))?$", re.I)
+UNCLAIM_CMD_RE = re.compile(r"^(?:释放|取消认领|unclaim)\s*[#＃]?(\d+)(?:\s*[:：\-—]?\s*(.*))?$", re.I)
+
+
+def parse_claim_commands(clean_text: str) -> list[tuple[str, int, str]]:
+    """Parse claim/unclaim lines. Returns commands ONLY when all non-empty lines are valid claim commands."""
+    lines = [ln.strip() for ln in (clean_text or "").splitlines() if ln.strip()]
+    if not lines:
+        return []
+    commands: list[tuple[str, int, str]] = []
+    for ln in lines:
+        m_claim = CLAIM_CMD_RE.match(ln)
+        if m_claim:
+            num = int(m_claim.group(1))
+            note = str(m_claim.group(2) or "").strip()
+            if num >= 1:
+                commands.append(("claim", num, note))
+                continue
+        m_unclaim = UNCLAIM_CMD_RE.match(ln)
+        if m_unclaim:
+            num = int(m_unclaim.group(1))
+            note = str(m_unclaim.group(2) or "").strip()
+            if num >= 1:
+                commands.append(("unclaim", num, note))
+                continue
+        return []
+    return commands
+
+
+def _resolve_target_episode(
+    episodes: list[dict[str, Any]],
+    *,
+    in_reply_to: str = "",
+    references: str = "",
+) -> dict[str, Any] | None:
+    """Resolve the exact episode replied to using In-Reply-To / References, falling back to latest."""
+    if not episodes:
+        return None
+    irt = (in_reply_to or "").strip()
+    refs = (references or "").strip()
+    if irt:
+        for ep in reversed(episodes):
+            mid = str(ep.get("message_id") or "").strip()
+            if mid and (mid == irt or mid in irt):
+                return ep
+    if refs:
+        for ep in reversed(episodes):
+            mid = str(ep.get("message_id") or "").strip()
+            if mid and mid in refs:
+                return ep
+    return episodes[-1]
+
+
 def process_feedback(
     pdir: Path,
     *,
@@ -464,8 +570,11 @@ def process_feedback(
     source_channel: str = "email_reply",
     reply_id: str = "",
     subject: str = "",
+    in_reply_to: str = "",
+    references: str = "",
+    claims_only: bool = False,
 ) -> dict[str, Any]:
-    """Enforce Sender Policy and reconcile trusted feedback into inspectable Profile Guidelines."""
+    """Enforce Sender Policy, handle zero-LLM seed claims, and reconcile trusted feedback into Profile Guidelines."""
     profile = load_profile(pdir)
     memory = load_memory(pdir)
     sender_norm = parseaddr(sender_email)[1].strip().lower()
@@ -477,11 +586,86 @@ def process_feedback(
     if not clean_text:
         return {"status": "ignored_empty", "sender": sender_norm}
 
+    is_trusted = sender_norm in trusted
+    is_team = sender_norm in team_members
+
+    # Intercept claim / unclaim commands BEFORE 3-tier LLM reconciliation so neither
+    # trusted_editors nor team_members mutate profile.yaml or create pending_owner_approval noise.
+    # External senders remain strictly quarantined below.
+    claim_cmds = parse_claim_commands(clean_text)
+    if claim_cmds and (is_trusted or is_team):
+        target_ep = _resolve_target_episode(
+            memory.get("episodes") or [],
+            in_reply_to=in_reply_to,
+            references=references,
+        )
+        if not target_ep or not target_ep.get("issue_id"):
+            return {
+                "status": "claim_no_episode",
+                "sender": sender_norm,
+                "profile_mutated": False,
+                "note": "未找到可认领的历史期次。",
+            }
+        issue_id = str(target_ep["issue_id"])
+        seed_claims = memory.setdefault("seed_claims", {})
+        ts = now_cst_iso()
+        updated: list[dict[str, Any]] = []
+        for action, num, note in claim_cmds:
+            finding_id = f"finding-{num}"
+            seed_id = f"{issue_id}:{finding_id}"
+            if action == "claim":
+                rec = {
+                    "seed_id": seed_id,
+                    "issue_id": issue_id,
+                    "finding_id": finding_id,
+                    "status": "claimed",
+                    "claimed_by": sender_norm,
+                    "claimed_at": ts,
+                    "note": note[:200],
+                    "reply_id": reply_id,
+                    "channel": source_channel,
+                }
+            else:
+                rec = {
+                    "seed_id": seed_id,
+                    "issue_id": issue_id,
+                    "finding_id": finding_id,
+                    "status": "unclaimed",
+                    "claimed_by": "",
+                    "claimed_at": "",
+                    "note": "",
+                    "released_by": sender_norm,
+                    "released_at": ts,
+                    "reply_id": reply_id,
+                    "channel": source_channel,
+                }
+            seed_claims[seed_id] = rec
+            updated.append({"action": action, "seed_id": seed_id, "status": rec["status"], "note": rec["note"]})
+
+        if reply_id and reply_id not in memory["processed_reply_ids"]:
+            memory["processed_reply_ids"].append(reply_id)
+        save_memory(pdir, memory)
+        return {
+            "status": "claim_updated",
+            "sender": sender_norm,
+            "profile_mutated": False,
+            "issue_id": issue_id,
+            "claims": updated,
+            "note": f"已更新 {len(updated)} 条选题认领状态（未改动 Profile）。",
+        }
+
+    if claims_only:
+        return {
+            "status": "skipped_non_claim",
+            "sender": sender_norm,
+            "profile_mutated": False,
+        }
+
     # 3-Tier Feedback Policy:
     #   1) trusted_editors (Owner) -> directly reconciles Profile
     #   2) team_members (Internal team) -> queued in team_suggestions for Owner approval
     #   3) external / client -> quarantined in pending_feedback, NEVER mutates Profile or auto-replies
-    if sender_norm in team_members and sender_norm not in trusted:
+    if is_team and not is_trusted:
         entry = {
             "received_at": now_cst_iso(),
             "sender": sender_norm,
@@ -502,7 +686,7 @@ def process_feedback(
             "note": "内部同事反馈已入建议池，待主理人确认后纳入，未直接改写 Profile。",
         }
 
-    if sender_norm not in trusted:
+    if not is_trusted:
         entry = {
             "received_at": now_cst_iso(),
             "sender": sender_norm,
@@ -713,7 +897,13 @@ def _extract_fetch_bytes(msg_data: Any) -> bytes:
     return b""
 
 
-def poll_imap_replies(pdir: Path, *, limit: int = 25, lookback_days: int = 14) -> dict[str, Any]:
+def poll_imap_replies(
+    pdir: Path,
+    *,
+    limit: int = 25,
+    lookback_days: int = 14,
+    claims_only: bool = False,
+) -> dict[str, Any]:
     """Poll IMAP INBOX with bounded SINCE search + header peek for replies matching sent issues."""
     profile = load_profile(pdir)
     memory = load_memory(pdir)
@@ -785,7 +975,12 @@ def poll_imap_replies(pdir: Path, *, limit: int = 25, lookback_days: int = 14) -
                 source_channel="imap_email_reply",
                 reply_id=mid or f"imap-{num.decode('ascii', errors='ignore')}",
                 subject=subj,
+                in_reply_to=in_reply_to,
+                references=refs,
+                claims_only=claims_only,
             )
+            if claims_only and res.get("status") == "skipped_non_claim":
+                continue
             matched_results.append(res)
     finally:
         try:

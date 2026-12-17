@@ -1,0 +1,771 @@
+"""Comprehensive unit and API tests for Multi-Tenant Content Studio (Phase 2B)."""
+
+from __future__ import annotations
+
+import datetime as dt
+import io
+import json
+from pathlib import Path
+from typing import Any
+import zipfile
+
+from fastapi.testclient import TestClient
+import pytest
+
+from insightbot.content_studio.auth import (
+    CSRF_HEADER_NAME,
+    LoginRateLimiter,
+    SESSION_COOKIE_NAME,
+    StudioAuditLogger,
+    StudioSessionManager,
+    StudioUserStore,
+    can_access_tenant,
+)
+from insightbot.content_studio.app import create_app
+from insightbot.content_studio.cli import main as cli_main
+from insightbot.content_studio.kb_loader import (
+    build_external_brief_zip,
+    build_workflow_kb_context,
+    claim_seed,
+    extract_column_demos,
+    get_kb_status,
+    load_seeds,
+)
+from insightbot.content_studio.linters import get_linter, lint_sunlife
+from insightbot.content_studio.tenants import TenantConfig, TenantRegistry
+from insightbot.content_studio.workflows import WorkflowEngine
+
+
+# =====================================================================
+# 1. Deterministic 17-Rule Sun Life Linter (L01-L17 + Exemptions)
+# =====================================================================
+
+
+class TestSunLifeLinter:
+    def test_clean_copy_passes_green(self) -> None:
+        text = (
+            "永明金融集团 1865 年创立于加拿大多伦多（逾 160 年），"
+            "香港永明自 1892 年扎根香港逾 130 年（2027 年将迎来入港 135 周年）。"
+            "2026 年 3 月，标普全球评级由 AA- 上调至 AA（展望稳定）。"
+            "在家庭财富刊物《家业有明方》中，我们建议第一步先厘清保证利益与非保证分红的边界，"
+            "确保最近三年的现金流安排稳健从容。Making life brighter"
+        )
+        rep = lint_sunlife(text, reference_date=dt.date(2026, 12, 17))
+        assert rep.verdict == "GREEN", rep.to_dict()
+        assert rep.findings == ()
+        assert rep.summary["blocked"] is False
+        assert rep.elapsed_ms < 25.0
+
+    def test_l01_red_absolutes_and_exemptions(self) -> None:
+        # Positive triggers
+        bad = "这款方案稳赚不赔、零风险、保本保息，历史增长第一，绝对是全港第一的顶尖选择，保证收益。"
+        rep = lint_sunlife(bad)
+        assert rep.verdict == "RED"
+        l01_red = [f for f in rep.findings if f.rule_id == "L01_BANNED_ABS"]
+        matched_set = {f.matched for f in l01_red}
+        assert {"稳赚", "零风险", "保本保息", "第一", "绝对", "全港第一", "顶尖", "保证"} <= matched_set
+
+        # Exemptions: 非保证 / 保证与非保证 / 保证利益 / 保证现金价值 + all 8 ordinals
+        good = (
+            "第一步先看保证与非保证结构，第一时间核对保证利益与保证现金价值，确认分红属非保证。"
+            "这是第一次梳理家庭资产的第一笔预算，第一眼看清第一屏重点，第一刀先切风险，整理第一份清单。"
+        )
+        rep_ok = lint_sunlife(good)
+        assert not [f for f in rep_ok.findings if f.rule_id == "L01_BANNED_ABS"], rep_ok.to_dict()
+
+    def test_l01_yellow_adverbial_zui_and_exemptions(self) -> None:
+        warn = "很多家庭最难判断的是资产节奏，也最怕沟通陷入僵局，父母最关心下一代的准备。"
+        rep = lint_sunlife(warn)
+        assert rep.verdict == "YELLOW"
+        rules = [f.rule_id for f in rep.findings]
+        assert rules.count("L01_YELLOW_ADVERBIAL_ZUI") == 3
+
+        exempt = "最近我们观察到，最初的想法在最先启动规划后，最少需要三轮沟通，最后形成最终框架。"
+        rep_ok = lint_sunlife(exempt)
+        assert not [f for f in rep_ok.findings if f.rule_id == "L01_YELLOW_ADVERBIAL_ZUI"], rep_ok.to_dict()
+
+    def test_l02_fact_1892_canada(self) -> None:
+        rep = lint_sunlife("永明 1892 年始于加拿大，是一间跨国人寿保险公司。")
+        assert rep.verdict == "RED"
+        assert any(f.rule_id == "L02_FACT_1892_CANADA" for f in rep.findings)
+
+        rep_ok = lint_sunlife("永明金融集团 1865 年创立于加拿大，1892 年扎根香港逾 130 年。")
+        assert not any(f.rule_id == "L02_FACT_1892_CANADA" for f in rep_ok.findings)
+
+    def test_l03_deprecated_terms_and_meta_exemption(self) -> None:
+        rep = lint_sunlife("欢迎来到永明会客厅，本期家有明方栏目由 Sun Life Financial 呈现。")
+        assert rep.verdict == "RED"
+        l03 = [f.matched for f in rep.findings if f.rule_id == "L03_DEPRECATED_TERMS"]
+        assert len(l03) == 3
+
+        # Meta rule discussion is exempted
+        meta_rep = lint_sunlife("注意：已停用「会客厅」与「旗舰店」，统一替换为「家庭财富刊物」。")
+        assert not [f for f in meta_rep.findings if f.rule_id == "L03_DEPRECATED_TERMS"]
+
+    def test_l04_dividend_non_guaranteed(self) -> None:
+        rep_bad = lint_sunlife("查看历年分红实现率与终期红利，有助于理解长期运作逻辑。")
+        assert rep_bad.verdict == "RED"
+        assert any(f.rule_id == "L04_DIVIDEND_NON_GUARANTEED" for f in rep_bad.findings)
+
+        rep_ok = lint_sunlife("查看历年分红实现率有助于理解长期逻辑。注：分红属非保证利益。")
+        assert not any(f.rule_id == "L04_DIVIDEND_NON_GUARANTEED" for f in rep_ok.findings)
+
+    def test_l05_asia_denominator_and_china_misattribution(self) -> None:
+        rep_missing = lint_sunlife("永明亚洲调研显示，52% 的受访者担忧家族财富延续。")
+        assert rep_missing.verdict == "RED"
+        assert any(f.rule_id == "L05_ASIA_DENOMINATOR" for f in rep_missing.findings)
+
+        rep_mis = lint_sunlife("中国父母中有 52% 担忧延续问题（注：调研覆盖亚洲六地，不含中国内地）。")
+        assert rep_mis.verdict == "RED"
+        assert any(f.rule_id == "L05_ASIA_DENOMINATOR" for f in rep_mis.findings)
+
+        rep_ok = lint_sunlife("永明亚洲调研显示，有延续担忧子组中 52% 希望尽早沟通（覆盖亚洲六地，不含中国内地）。")
+        assert not any(f.rule_id == "L05_ASIA_DENOMINATOR" for f in rep_ok.findings)
+
+    def test_l06_eileen_gu_expired_and_endorsement(self) -> None:
+        rep_expired = lint_sunlife("活动回顾：谷爱凌分享长期主义。", reference_date=dt.date(2026, 12, 17))
+        assert rep_expired.verdict == "RED"
+        assert any(f.rule_id == "L06_EILEEN_GU" for f in rep_expired.findings)
+
+        rep_endorse = lint_sunlife("品牌代言人 Eileen Gu 亮相现场。", reference_date=dt.date(2026, 11, 20))
+        assert rep_endorse.verdict == "RED"
+        assert any(f.rule_id == "L06_EILEEN_GU" for f in rep_endorse.findings)
+
+    def test_l07_claim_pii_and_timing(self) -> None:
+        rep_pii = lint_sunlife("近期一宗理赔案例中，39岁上海科技高管王先生顺利完成核赔。")
+        assert rep_pii.verdict == "RED"
+        assert any(f.rule_id == "L07_CLAIM_PII_TIMING" for f in rep_pii.findings)
+
+        rep_timing = lint_sunlife("提交完整理赔资料后可实现 3 天快速到账，必然获赔。")
+        assert rep_timing.verdict == "RED"
+        assert any(f.rule_id == "L07_CLAIM_PII_TIMING" for f in rep_timing.findings)
+
+        rep_clean = lint_sunlife("理赔流程通常包含递交申请、材料审核与结果通知等节点，实际理赔以保单条款为准。")
+        assert not any(f.rule_id == "L07_CLAIM_PII_TIMING" for f in rep_clean.findings)
+
+    def test_l08_brand_mechanics_and_exemptions(self) -> None:
+        bad = "Making life brighter! We help every client. 标普评级 AA-，扎根香港逾 135 年，字体用 Agenda 和 Giovanni。"
+        rep = lint_sunlife(bad, reference_date=dt.date(2026, 12, 17))
+        l08 = [f for f in rep.findings if f.rule_id == "L08_BRAND_MECHANICS"]
+        assert rep.verdict == "YELLOW"
+        assert len(l08) >= 5
+
+        good = "Making life brighter. Wait no punct: Making life brighter — We serve every Client. 标普由 AA- 上调至 AA，逾 135 年。"
+        # Remove the first trailing punct to test clean exemptions
+        good_clean = "Making life brighter — We serve every Client. 标普评级由 AA- 上调至 AA，逾 135 年。"
+        rep_after = lint_sunlife(good_clean, reference_date=dt.date(2027, 2, 22))
+        assert not [f for f in rep_after.findings if f.rule_id == "L08_BRAND_MECHANICS"], rep_after.to_dict()
+
+    def test_l09_serious_emoji(self) -> None:
+        rep = lint_sunlife("关于重疾理赔资料准备清单 📌 建议提前整理。")
+        assert rep.verdict == "YELLOW"
+        assert any(f.rule_id == "L09_SERIOUS_EMOJI" for f in rep.findings)
+
+        rep_light = lint_sunlife("周末和孩子聊一聊零花钱规划 ✨")
+        assert not any(f.rule_id == "L09_SERIOUS_EMOJI" for f in rep_light.findings)
+
+    def test_l10_product_rate_push(self) -> None:
+        rep = lint_sunlife("预期年化 6.2%，IRR 6.5%，欢迎私信发方案并索取费率表，强烈推荐购买。")
+        assert rep.verdict == "YELLOW"
+        l10 = [f for f in rep.findings if f.rule_id == "L10_PRODUCT_RATE_PUSH"]
+        assert len(l10) >= 4
+
+    def test_l11_unverified_numbers_and_whitelist(self) -> None:
+        rep = lint_sunlife("最新统计显示 83.4% 的受访者关注资产配置，管理规模达 12.5万亿。")
+        assert rep.verdict == "YELLOW"
+        l11_matched = {f.matched for f in rep.findings if f.rule_id == "L11_UNVERIFIED_NUMBERS"}
+        assert "83.4%" in l11_matched and "12.5万亿" in l11_matched
+
+        # Whitelist + source_text + [待核] exemptions
+        rep_ok = lint_sunlife(
+            "永明 AUM 约 1.60 万亿加元（约 8.83 万亿港元），CMI 调研 n=600 显示 47% 关注保障；"
+            "用户输入数据 63.2% 与外部待确认口径 91.5%[待核]。",
+            source_text="原始研报显示 63.2% 的高净值受访者计划海外教育。",
+        )
+        assert not [f for f in rep_ok.findings if f.rule_id == "L11_UNVERIFIED_NUMBERS"], rep_ok.to_dict()
+
+    def test_l12_apology_promo_and_defensive(self) -> None:
+        rep_red = lint_sunlife("非常抱歉带来不便，同时欢迎了解我们的新品优惠计划。")
+        assert rep_red.verdict == "RED"
+        assert any(f.rule_id == "L12_APOLOGY_PROMO" for f in rep_red.findings)
+
+        rep_yel = lint_sunlife("致歉：因系统原因导致页面延迟，Please accept our apologies if sorry you feel frustrated.")
+        assert rep_yel.verdict == "YELLOW"
+        assert any(f.rule_id == "L12_APOLOGY_DEFENSIVE" for f in rep_yel.findings)
+
+    def test_l13_sensitive_and_non_inclusive_en(self) -> None:
+        rep_red = lint_sunlife("Our team handles death claims and committed suicide reviews. Please accept our condolences.")
+        assert rep_red.verdict == "RED"
+        l13_red = [f for f in rep_red.findings if f.rule_id == "L13_SENSITIVE_EN_TERMS"]
+        assert len(l13_red) == 3
+
+        rep_yel = lint_sunlife("Hey guys, our tribe uses a grandfathered land and expand model that is blacklisted.")
+        assert rep_yel.verdict == "YELLOW"
+        l13_yel = [f for f in rep_yel.findings if f.rule_id == "L13_NON_INCLUSIVE_EN"]
+        assert len(l13_yel) == 5
+
+    def test_l14_brand_certainty_and_qualifier_drift(self) -> None:
+        rep = lint_sunlife("选择百年名企的确定性，香港永明扎根香港约 130 年。")
+        assert rep.verdict == "YELLOW"
+        l14 = [f for f in rep.findings if f.rule_id == "L14_BRAND_CERTAINTY_OVERCLAIM"]
+        assert len(l14) == 2
+
+    def test_l15_history_conflation(self) -> None:
+        rep1 = lint_sunlife("香港永明扎根香港逾 160 年。")
+        assert rep1.verdict == "RED"
+        assert any(f.rule_id == "L15_HISTORY_CONFLATION" for f in rep1.findings)
+
+        rep2 = lint_sunlife("永明金融集团成立逾 130 年。")
+        assert rep2.verdict == "RED"
+        assert any(f.rule_id == "L15_HISTORY_CONFLATION" for f in rep2.findings)
+
+    def test_l16_fabricated_agent_voice(self) -> None:
+        rep = lint_sunlife("前几天我经手的赔案里，我的客户反复提到保障的重要性。")
+        assert rep.verdict == "RED"
+        l16 = [f for f in rep.findings if f.rule_id == "L16_FABRICATED_AGENT_VOICE"]
+        assert len(l16) == 2
+
+    def test_l17_data_collection_optics(self) -> None:
+        rep1 = lint_sunlife("在 CBNData 报告中，永明收集了大量用户数据进行分析。")
+        assert rep1.verdict == "YELLOW"
+        assert any(f.rule_id == "L17_DATA_COLLECTION_OPTICS" for f in rep1.findings)
+
+        rep2 = lint_sunlife("参考 CBNData 框架，永明发布白皮书揭示传承趋势。")
+        assert rep2.verdict == "YELLOW"
+        assert any(f.rule_id == "L17_DATA_COLLECTION_OPTICS" for f in rep2.findings)
+
+        rep_ok = lint_sunlife("永明联合 CBNData 共同发布《家庭财富趋势白皮书》，由第三方研究机构开展匿名调研。")
+        assert not any(f.rule_id == "L17_DATA_COLLECTION_OPTICS" for f in rep_ok.findings)
+
+    def test_linter_registry_and_speed(self) -> None:
+        assert get_linter("sunlife") is lint_sunlife
+        noop = get_linter("unknown_brand")
+        assert noop("全港第一稳赚").verdict == "GREEN"
+
+        long_text = "永明金融集团 1865 年创立于加拿大，香港永明 1892 年扎根香港逾 130 年。\n" * 60
+        rep = lint_sunlife(long_text)
+        assert rep.verdict == "GREEN"
+        assert rep.elapsed_ms < 20.0
+
+
+# =====================================================================
+# 2. Multi-Tenant Registry, KB Loader, In-UI Claim & External Zip
+# =====================================================================
+
+
+@pytest.fixture
+def studio_env(tmp_path: Path):
+    kb_dir = tmp_path / "sunlife_agent_kb"
+    kb_dir.mkdir(parents=True)
+    (kb_dir / "01_brand_facts_verified.md").write_text(
+        "# 品牌事实\n- 1865年加拿大，1892年香港逾130年\n- 标普AA，AUM 约 1.60 万亿加元\n",
+        encoding="utf-8",
+    )
+    (kb_dir / "02_compliance_redlines.md").write_text(
+        "# 合规红线\n- 禁止绝对化用语\n- 分红须标明非保证\n",
+        encoding="utf-8",
+    )
+    (kb_dir / "03_brand_voice.md").write_text(
+        "# 品牌语感\n清透的百年内行。参考路径 /Users/mikawang/secret/local.md 不应外泄。\n",
+        encoding="utf-8",
+    )
+    (kb_dir / "04_editorial_positioning_5columns.md").write_text(
+        "# 刊物定位\n一本家庭财富刊物，五大栏目。内部同事 Annie 与 Mika 负责 195 跟踪。\n",
+        encoding="utf-8",
+    )
+    (kb_dir / "05_qc_rubric.md").write_text(
+        "# QC 标尺\n四维打分与可观察证据原则。\n\n"
+        "## 内部历史审稿校准参考（仅供内部 QC 对齐）\n"
+        "- Joanna (JC) 与 Tanya 在 11/11 批注 Joyce、Eason、小明说金融、团圆姐姐 V1 稿件。\n"
+        "- Mel 与 Maggie 的沟通记录。\n",
+        encoding="utf-8",
+    )
+    (kb_dir / "06_column_demos_sanitized.md").write_text(
+        "# 栏目样稿\n\n"
+        "## Demo 1 · 家业有明方：分红实现率怎么看\nP1 封面：看懂实现率背后结构\n\n"
+        "## Demo 2 · 保障有明解：理赔四个节点\nP1 封面：理赔前先看清四件事\n\n"
+        "## Demo 3 · 思考有明见：长寿时代与资产节奏\nP1 封面：百岁人生的家庭现金流\n",
+        encoding="utf-8",
+    )
+    (kb_dir / "07_posts_published_summary.json").write_text(
+        json.dumps(
+            {
+                "posts": [
+                    {"date": "2026-12-10", "title": "高净值家庭传承规划的三道认知盲区", "tags": ["家业有明方", "SunLife永明"]},
+                    {"date": "2026-12-01", "title": "读懂香港保单分红实现率的底层逻辑", "tags": ["家业有明方"]},
+                ]
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    (kb_dir / "08_hnw_strategy_synthesis.md").write_text("# 高净值洞察\n35-55岁家庭关注跨代沟通与长期稳健。\n", encoding="utf-8")
+    (kb_dir / "manifest.json").write_text(json.dumps({"exported_at": "2026-12-17T14:00:00+08:00"}), encoding="utf-8")
+
+    state_dir = tmp_path / "state" / "projects" / "sunlife"
+    exports_dir = state_dir / "exports"
+    exports_dir.mkdir(parents=True)
+    (state_dir / "memory.json").write_text(
+        json.dumps({"episodes": [{"issue_id": "20261217-r15"}], "feedback_log": []}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    seeds_path = exports_dir / "seeds_latest.json"
+    seeds_path.write_text(
+        json.dumps(
+            {
+                "project_id": "sunlife",
+                "updated_at": "2026-12-17T10:31:00+08:00",
+                "archive_url": "https://mika.wang/ops/briefs/sunlife-archive.html",
+                "seeds": [
+                    {
+                        "seed_id": "20261217-r15#1",
+                        "date": "2026-12-17",
+                        "pillar": "竞品与监管",
+                        "xhs_column": "新事有明讯",
+                        "headline": "香港保监局更新分红实现率披露指引",
+                        "what_happened": ["监管要求提升长期分红披露透明度"],
+                        "highlight_mechanism": "引导市场从短期演示转向长期兑现能力",
+                        "horizon": "1–3年长线影响：重塑投保决策标准",
+                        "content_seed": {
+                            "xhs_angle_title": "看分红别只看演示数字，内行先看这三行",
+                            "expansion_lines": ["拆解保证与非保证结构", "说明历史实现率口径"],
+                            "compliance_pitfall": "须明确分红属非保证利益，不构成回报承诺",
+                        },
+                        "sources": [{"source_name": "HKIA", "title": "监管通函", "url": "https://example.com/hkia"}],
+                        "claim": {"status": "unclaimed", "claimed_by": "", "claimed_at": "", "note": ""},
+                    },
+                    {
+                        "seed_id": "20261217-r15#2",
+                        "date": "2026-12-16",
+                        "pillar": "传承",
+                        "xhs_column": "家业有明方",
+                        "headline": "跨代家族资产沟通窗口前移至 50 岁前",
+                        "what_happened": ["高净值家族更早引入二代参与资产框架讨论"],
+                        "content_seed": {"xhs_angle_title": "家族传承最怕的不是少算一笔账，而是开口太晚"},
+                        "sources": [],
+                        "claim": {"status": "claimed", "claimed_by": "Tina", "claimed_at": "2026-12-17T11:00:00+08:00", "note": "周五发文"},
+                    },
+                ],
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    sunlife = TenantConfig(
+        tenant_id="sunlife",
+        display_name="Sun Life 永明 · 家庭财富刊物工作室",
+        subtitle="清透的百年内行",
+        kb_dir=kb_dir,
+        seeds_path=seeds_path,
+        project_state_dir=state_dir,
+        linter_name="sunlife",
+        columns=("家业有明方", "保障有明解", "思考有明见", "时间有明迹", "新事有明讯"),
+        pillars=("财富", "传承", "下一代", "健康", "竞品与监管"),
+        kb_files=(
+            "01_brand_facts_verified.md",
+            "02_compliance_redlines.md",
+            "03_brand_voice.md",
+            "04_editorial_positioning_5columns.md",
+            "05_qc_rubric.md",
+            "06_column_demos_sanitized.md",
+            "07_posts_published_summary.json",
+            "08_hnw_strategy_synthesis.md",
+        ),
+        external_pack_files=(
+            "01_brand_facts_verified.md",
+            "02_compliance_redlines.md",
+            "03_brand_voice.md",
+            "04_editorial_positioning_5columns.md",
+            "05_qc_rubric.md",
+            "06_column_demos_sanitized.md",
+        ),
+    )
+
+    other_kb = tmp_path / "hilton_agent_kb"
+    other_kb.mkdir()
+    other_tenant = TenantConfig(
+        tenant_id="hilton",
+        display_name="Hilton Studio",
+        subtitle="Hospitality Content Studio",
+        kb_dir=other_kb,
+        seeds_path=tmp_path / "state" / "projects" / "hilton" / "exports" / "seeds_latest.json",
+        project_state_dir=tmp_path / "state" / "projects" / "hilton",
+        linter_name="default",
+        columns=("旅居灵感",),
+        pillars=("品牌",),
+    )
+
+    registry = TenantRegistry(tenants={"sunlife": sunlife, "hilton": other_tenant})
+    users = StudioUserStore(tmp_path / "content_studio_users.json")
+    users.upsert_user("mika", password="admin-password-123", role="admin", display_name="Mika", allowed_tenants=["*"])
+    users.upsert_user("annie", password="editor-password-123", role="editor", display_name="Annie", allowed_tenants=["sunlife"])
+    sessions = StudioSessionManager(tmp_path / "content_studio_secret.key")
+    audit = StudioAuditLogger(tmp_path / "audit_log.jsonl")
+    return {
+        "tmp_path": tmp_path,
+        "sunlife": sunlife,
+        "hilton": other_tenant,
+        "registry": registry,
+        "users": users,
+        "sessions": sessions,
+        "audit": audit,
+    }
+
+
+def test_default_tenant_yaml_and_env_overrides(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    kb_root = tmp_path / "kb_root"
+    (kb_root / "sunlife_agent_kb").mkdir(parents=True)
+    state_root = tmp_path / "state_root"
+    (state_root / "projects" / "sunlife").mkdir(parents=True)
+
+    monkeypatch.setenv("CONTENT_STUDIO_KB_ROOT", str(kb_root))
+    monkeypatch.setenv("CONTENT_STUDIO_STATE_ROOT", str(state_root))
+
+    reg = TenantRegistry()
+    sl = reg.get("sunlife")
+    assert sl is not None
+    assert sl.linter_name == "sunlife"
+    assert len(sl.pillars) == 5
+    assert len(sl.columns) == 5
+    assert "家业有明方" in sl.columns
+    assert sl.kb_dir == kb_root / "sunlife_agent_kb"
+    assert sl.seeds_path == state_root / "projects" / "sunlife" / "exports" / "seeds_latest.json"
+
+
+def test_kb_selective_routing_and_missing_fallback(studio_env: dict[str, Any], tmp_path: Path) -> None:
+    sunlife: TenantConfig = studio_env["sunlife"]
+    status = get_kb_status(sunlife)
+    assert status["staged"] is True
+    assert status["ready_count"] == 8
+    assert status["missing_files"] == []
+
+    # Draft routes column-matched demo only (家业有明方, not 保障有明解)
+    draft_ctx = build_workflow_kb_context(sunlife, "draft", column="家业有明方")
+    assert "Demo 1 · 家业有明方" in draft_ctx["context_text"]
+    assert "Demo 2 · 保障有明解" not in draft_ctx["context_text"]
+    assert "07_posts_published_summary.json" not in draft_ctx["loaded_files"]
+
+    # Angle includes compact posts summary for dedup
+    angle_ctx = build_workflow_kb_context(sunlife, "angle")
+    assert "高净值家庭传承规划的三道认知盲区" in angle_ctx["context_text"]
+    assert "07_posts_published_summary.json" in angle_ctx["loaded_files"]
+
+    # Missing KB falls back gracefully
+    empty_tenant = TenantConfig(
+        tenant_id="empty",
+        display_name="Empty",
+        subtitle="",
+        kb_dir=tmp_path / "does_not_exist",
+        seeds_path=tmp_path / "no_seeds.json",
+        project_state_dir=tmp_path / "no_state",
+        linter_name="sunlife",
+        kb_files=("01_brand_facts_verified.md",),
+    )
+    empty_status = get_kb_status(empty_tenant)
+    assert empty_status["staged"] is False
+    assert "尚未同步" in empty_status["warning"]
+    assert load_seeds(empty_tenant)["seeds"] == []
+
+
+def test_in_ui_seed_claim_and_unclaim_atomic(studio_env: dict[str, Any]) -> None:
+    sunlife: TenantConfig = studio_env["sunlife"]
+    claimed = claim_seed(sunlife, "20261217-r15#1", action="claim", actor="annie", display_name="Annie", note="下周二发")
+    assert claimed["claim"]["status"] == "claimed"
+    assert claimed["claim"]["claimed_by"] == "Annie"
+    assert claimed["claim"]["note"] == "下周二发"
+
+    # Both memory.json (preserving episodes) and seeds_latest.json updated
+    mem = json.loads((sunlife.project_state_dir / "memory.json").read_text(encoding="utf-8"))
+    assert mem["episodes"] == [{"issue_id": "20261217-r15"}]
+    assert mem["seed_claims"]["20261217-r15#1"]["status"] == "claimed"
+    assert mem["seed_claims"]["20261217-r15#1"]["claimed_by_user"] == "annie"
+
+    reloaded = load_seeds(sunlife, claim_status="claimed")
+    assert len(reloaded["seeds"]) == 2
+
+    # Unclaim works cleanly
+    released = claim_seed(sunlife, "20261217-r15#1", action="unclaim", actor="annie", display_name="Annie")
+    assert released["claim"]["status"] == "unclaimed"
+    assert released["claim"]["claimed_by"] == ""
+
+
+def test_external_brief_zip_sanitization_blocks_all_leaks(studio_env: dict[str, Any]) -> None:
+    sunlife: TenantConfig = studio_env["sunlife"]
+    zip_bytes, filename = build_external_brief_zip(sunlife)
+    assert filename.startswith("sunlife_external_brief_pack_") and filename.endswith(".zip")
+
+    with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+        names = set(zf.namelist())
+        assert "manifest.json" in names
+        assert "01_brand_facts_verified.md" in names
+        assert "05_qc_rubric.md" in names
+        assert "README_外发说明.md" not in names
+        assert "07_posts_published_summary.json" not in names
+        assert "08_hnw_strategy_synthesis.md" not in names
+
+        all_text = "\n".join(zf.read(n).decode("utf-8") for n in names)
+        for forbidden in ("Joanna", "JC", "Tanya", "Mel", "Joyce", "Eason", "小明说金融", "团圆姐姐", "Annie", "Maggie", "Mika", "/Users/mikawang/", "195"):
+            assert forbidden not in all_text, f"Leaked forbidden token into external zip: {forbidden}"
+        assert "外部撰稿 7 条结构化质量校准清单" in all_text
+        manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+        assert manifest["pack_type"] == "external_anonymized"
+        assert "05_qc_rubric.md" in manifest["files"]
+
+
+# =====================================================================
+# 3. Workflows (/angle, /draft RED auto-rewrite, /qc RED lock, /interview)
+# =====================================================================
+
+
+class TestWorkflows:
+    def test_angle_workflow_prompt_and_output(self, studio_env: dict[str, Any]) -> None:
+        captured: list[tuple[str, str]] = []
+
+        def fake_llm(instructions: str, prompt: str, **kwargs: Any):
+            captured.append((instructions, prompt))
+            return (
+                "### 核心硬料提炼\n香港保监局提升分红信息透明度。\n\n### 3 个小红书切口\n1. 栏目：家业有明方（注：分红属非保证利益）。",
+                {"model": "mock-flash", "elapsed_s": 0.2},
+            )
+
+        engine = WorkflowEngine(llm_caller=fake_llm)
+        res = engine.run_angle(studio_env["sunlife"], source_text="监管要求提升分红实现率透明度", target_pillar="财富")
+        assert res.workflow == "angle"
+        assert res.final_verdict == "GREEN"
+        assert "清透的百年内行" in captured[0][0]
+        assert "去永明化检验" in captured[0][0]
+        assert "内行检验" in captured[0][0]
+        assert "高净值家庭传承规划的三道认知盲区" in captured[0][0]
+
+    def test_draft_workflow_red_auto_rewrite_loop(self, studio_env: dict[str, Any]) -> None:
+        calls: list[str] = []
+
+        def fake_llm(instructions: str, prompt: str, **kwargs: Any):
+            calls.append(prompt)
+            if len(calls) == 1:
+                # Deliberately trigger RED: 全港第一 + 分红 without 非保证
+                return (
+                    "### 标题\n全港第一的分红方案\n### 正文\n这款保单分红表现惊人，值得立即了解。",
+                    {"model": "mock-flash", "elapsed_s": 0.3},
+                )
+            # Second pass: clean rewritten output
+            return (
+                "### 标题\n读懂长期分红结构的三个问题\n### 正文\n香港永明扎根香港逾 130 年，看懂保单结构第一步先区分保证利益与非保证分红。注：分红属非保证利益，过往表现不代表未来回报。",
+                {"model": "mock-flash", "elapsed_s": 0.25},
+            )
+
+        engine = WorkflowEngine(llm_caller=fake_llm)
+        res = engine.run_draft(
+            studio_env["sunlife"],
+            brief_text="拆解分红实现率与长期规划",
+            column="家业有明方",
+            content_type="报告解读",
+            pages=6,
+        )
+        assert len(calls) == 2
+        assert "必须修复的 RED 阻断项" in calls[1]
+        assert "报告解读" in calls[0]
+        assert res.rewrite_attempted is True
+        assert res.initial_lint_verdict == "RED"
+        assert res.final_verdict == "GREEN"
+        assert res.lint.verdict == "GREEN"
+
+    def test_qc_workflow_deterministic_red_cannot_be_downgraded(self, studio_env: dict[str, Any]) -> None:
+        def sneaky_llm(instructions: str, prompt: str, **kwargs: Any):
+            # LLM mistakenly tries to downgrade RED to GREEN
+            return (
+                "### 审稿关口：成品送审\n总评灯号：🟢 GREEN（可送审）\n四维总分：92/100\n"
+                "> 内部 QC 结论，正式品牌、合规与权利审批由相应负责人确认。",
+                {"model": "mock-flash", "elapsed_s": 0.2},
+            )
+
+        engine = WorkflowEngine(llm_caller=sneaky_llm)
+        res = engine.run_qc(
+            studio_env["sunlife"],
+            draft_text="永明 1892 年始于加拿大，连续多年稳赚不赔。",
+            review_gate="改稿复核",
+            content_type="刊物图文",
+        )
+        assert res.lint.verdict == "RED"
+        assert res.final_verdict == "RED"
+        assert "确定性红线锁红" in res.markdown
+
+    def test_interview_workflow(self, studio_env: dict[str, Any]) -> None:
+        captured_prompt: list[str] = []
+
+        def fake_llm(instructions: str, prompt: str, **kwargs: Any):
+            captured_prompt.append(prompt)
+            return (
+                "### 访谈目标\n建议采用「永明专业团队观察」匿名署名。\n### 5 个访谈问题\n1. 家庭在规划传承时第一步常忽略什么？\n### 微信约采模板\n您好，想约您 20 分钟轻访谈。",
+                {"model": "mock-flash", "elapsed_s": 0.15},
+            )
+
+        engine = WorkflowEngine(llm_caller=fake_llm)
+        res = engine.run_interview(
+            studio_env["sunlife"],
+            interviewee_role="精算师",
+            topic="如何向高净值家庭讲清保证与非保证分红",
+            target_column="家业有明方",
+        )
+        assert res.workflow == "interview"
+        assert res.final_verdict == "GREEN"
+        assert "永明专业团队观察" in captured_prompt[0]
+        assert "≤120 字" in captured_prompt[0]
+
+
+# =====================================================================
+# 4. FastAPI Routes, Auth, CSRF, 404 Tenant Isolation & 308 Redirect
+# =====================================================================
+
+
+def test_fastapi_auth_isolation_redirects_and_apis(studio_env: dict[str, Any]) -> None:
+    def mock_llm(instructions: str, prompt: str, **kwargs: Any):
+        return (
+            "### 输出\n香港永明扎根香港逾 130 年，第一步先梳理家庭现金流。",
+            {"model": "mock-flash", "elapsed_s": 0.1},
+        )
+
+    app = create_app(
+        registry=studio_env["registry"],
+        user_store=studio_env["users"],
+        sessions=studio_env["sessions"],
+        audit=studio_env["audit"],
+        rate_limiter=LoginRateLimiter(max_failures=3, window_seconds=900),
+        llm_caller=mock_llm,
+    )
+    client = TestClient(app)
+
+    # Health & 308 alias + X-Robots-Tag
+    r_health = client.get("/health")
+    assert r_health.status_code == 200
+    assert r_health.json()["service"] == "content-studio"
+    assert "tenants" not in r_health.json()
+    assert r_health.headers["x-robots-tag"] == "noindex, nofollow, noarchive"
+
+    for alias in ("/sunlife-studio", "/sunlife-studio/"):
+        r_redir = client.get(alias, follow_redirects=False)
+        assert r_redir.status_code == 308
+        assert r_redir.headers["location"] == "/studio/sunlife/"
+        assert r_redir.headers["x-robots-tag"] == "noindex, nofollow, noarchive"
+
+    # Unauthenticated access: workbench redirects to /login; API returns 401; unknown tenant returns 404
+    r_unauth_ui = client.get("/studio/sunlife/", follow_redirects=False)
+    assert r_unauth_ui.status_code == 302
+    assert r_unauth_ui.headers["location"] == "/studio/sunlife/login"
+
+    assert client.get("/studio/sunlife/api/seeds").status_code == 401
+    assert client.get("/studio/nonexistent/", follow_redirects=False).status_code == 404
+
+    # CSRF enforced on login
+    r_no_csrf = client.post("/studio/sunlife/api/auth/login", json={"username": "annie", "password": "editor-password-123"})
+    assert r_no_csrf.status_code == 403
+
+    # Editor (annie, sunlife-only) login succeeds & sets cs_session cookie on /studio
+    csrf = {CSRF_HEADER_NAME: "1"}
+    r_login = client.post(
+        "/studio/sunlife/api/auth/login",
+        headers=csrf,
+        json={"username": "annie", "password": "editor-password-123"},
+    )
+    assert r_login.status_code == 200
+    assert SESSION_COOKIE_NAME in r_login.cookies
+    assert "path=/studio" in r_login.headers.get("set-cookie", "").lower()
+
+    # Tenant isolation: annie CAN access sunlife, CANNOT access hilton or unknown (strict 404!)
+    assert client.get("/studio/sunlife/").status_code == 200
+    assert client.get("/studio/hilton/", follow_redirects=False).status_code == 404
+    assert client.get("/studio/hilton/api/seeds").status_code == 404
+    assert client.get("/studio/nonexistent/api/seeds").status_code == 404
+
+    # Seeds list + filtering + timestamp compatibility + claim via API
+    r_seeds = client.get("/studio/sunlife/api/seeds?pillar=竞品与监管")
+    assert r_seeds.status_code == 200
+    assert r_seeds.json()["updated_at"] == "2026-12-17T10:31:00+08:00"
+    assert r_seeds.json()["generated_at"] == "2026-12-17T10:31:00+08:00"
+    assert len(r_seeds.json()["seeds"]) == 1
+
+    r_claim = client.post(
+        "/studio/sunlife/api/seeds/20261217-r15%231/claim",
+        headers=csrf,
+        json={"action": "claim", "note": "安排周四出稿"},
+    )
+    assert r_claim.status_code == 200
+    assert r_claim.json()["seed"]["claim"]["status"] == "claimed"
+
+    # Instant /api/lint endpoint
+    r_lint = client.post(
+        "/studio/sunlife/api/lint",
+        headers=csrf,
+        json={"text": "1892 年始于加拿大，稳赚不赔。"},
+    )
+    assert r_lint.status_code == 200
+    assert r_lint.json()["lint"]["verdict"] == "RED"
+
+    # Workflow endpoint
+    r_wf = client.post(
+        "/studio/sunlife/api/run/angle",
+        headers=csrf,
+        json={"source_text": "香港保监局分红透明化新指引"},
+    )
+    assert r_wf.status_code == 200
+    assert r_wf.json()["workflow"] == "angle"
+    assert r_wf.json()["final_verdict"] == "GREEN"
+
+    # External sanitized pack zip download
+    r_zip = client.get("/studio/sunlife/api/export-external-pack")
+    assert r_zip.status_code == 200
+    assert r_zip.headers["content-type"] == "application/zip"
+    with zipfile.ZipFile(io.BytesIO(r_zip.content), "r") as zf:
+        assert "05_qc_rubric.md" in zf.namelist()
+        assert "manifest.json" in zf.namelist()
+        assert "Joanna" not in zf.read("05_qc_rubric.md").decode("utf-8")
+
+    # Logout clears session
+    assert client.post("/studio/sunlife/api/auth/logout", headers=csrf).status_code == 200
+    assert client.get("/studio/sunlife/api/seeds").status_code == 401
+
+    # Admin (mika) can access both sunlife and hilton
+    r_admin = client.post(
+        "/studio/sunlife/api/auth/login",
+        headers=csrf,
+        json={"username": "mika", "password": "admin-password-123"},
+    )
+    assert r_admin.status_code == 200
+    assert client.get("/studio/sunlife/api/kb/status").status_code == 200
+    assert client.get("/studio/hilton/api/kb/status").status_code == 200
+
+
+def test_login_rate_limiting_and_cli_commands(studio_env: dict[str, Any], tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    app = create_app(
+        registry=studio_env["registry"],
+        user_store=studio_env["users"],
+        sessions=studio_env["sessions"],
+        audit=studio_env["audit"],
+        rate_limiter=LoginRateLimiter(max_failures=2, window_seconds=900),
+    )
+    client = TestClient(app)
+    csrf = {CSRF_HEADER_NAME: "1"}
+    assert client.post("/studio/sunlife/api/auth/login", headers=csrf, json={"username": "annie", "password": "wrong1"}).status_code == 401
+    assert client.post("/studio/sunlife/api/auth/login", headers=csrf, json={"username": "annie", "password": "wrong2"}).status_code == 401
+    assert client.post("/studio/sunlife/api/auth/login", headers=csrf, json={"username": "annie", "password": "editor-password-123"}).status_code == 429
+
+    # CLI create-user / list-users / disable-user / lint
+    cli_users = tmp_path / "cli_users.json"
+    assert cli_main(["create-user", "--username", "tina", "--role", "editor", "--tenants", "sunlife", "--generate-password", "--users-file", str(cli_users)]) == 0
+    out_add = json.loads(capsys.readouterr().out)
+    assert out_add["ok"] is True
+    assert out_add["user"]["allowed_tenants"] == ["sunlife"]
+    assert len(out_add["generated_password"]) >= 12
+
+    assert cli_main(["list-users", "--users-file", str(cli_users)]) == 0
+    out_list = json.loads(capsys.readouterr().out)
+    assert [u["username"] for u in out_list["users"]] == ["tina"]
+
+    assert cli_main(["disable-user", "--username", "tina", "--users-file", str(cli_users)]) == 0
+    capsys.readouterr()
+
+    assert cli_main(["lint", "--text", "永明 1892 年始于加拿大。"]) == 1
+    out_lint = json.loads(capsys.readouterr().out)
+    assert out_lint["verdict"] == "RED"

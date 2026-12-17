@@ -1,0 +1,52 @@
+# Sun Life 香港永明金融 — 精选中文播客白名单（Reference Preset）
+# 部署方式：经授权后复制到 ~/.local/state/insightbot-adaptive/projects/sunlife/podcast_sources.yaml
+# 规则：
+#   1. 严禁使用 feed.xyzfm.space（SPA HTML 壳，代码层也会硬拒绝）。
+#   2. 优先使用非 xyzfm 官方 RSS（如喜马拉雅 / Wavpub / Fireside / Typlog）。
+#   3. 小宇宙独占或补充节目配置 xiaoyuzhou_pid：先走本机 RSSHub (127.0.0.1:1200)，失败自动回退公开页 __NEXT_DATA__。
+#   4. 仅采集免费公开单集（payType == FREE），由 Stage 1 筛选 Top 3 后走缓存/ASR 全文精炼。
+
+schema_version: "1.0"
+podcasts:
+  - name: "不太保险"
+    official_rss: "https://proxy.wavpub.com/noninsurance.xml"
+    xiaoyuzhou_pid: "60b4b65f2454203893b8b288"
+    pillar_hints: ["财富", "健康", "竞品与监管"]
+    keywords: ["保险", "养老", "医疗", "香港", "分红", "重疾", "家庭", "理赔", "财富"]
+
+  - name: "知行小酒馆"
+    xiaoyuzhou_pid: "6013f9f58e2f7ee375cf4216"
+    pillar_hints: ["财富", "传承"]
+    keywords: ["投资", "资产配置", "退休", "养老", "家庭", "财富", "周期", "长寿", "教育", "理财"]
+
+  - name: "商业就是这样"
+    official_rss: "https://www.ximalaya.com/album/45764446.xml"
+    xiaoyuzhou_pid: "6022a183ef5fdaddc30bb101"
+    pillar_hints: ["财富", "竞品与监管"]
+    keywords: ["香港", "金融", "保险", "高净值", "家族", "银发", "养老", "医疗", "消费", "出海"]
+
+  - name: "声动早咖啡"
+    official_rss: "https://www.ximalaya.com/album/47274815.xml"
+    xiaoyuzhou_pid: "60de7c003dd577b40d5a40f3"
+    pillar_hints: ["财富", "竞品与监管", "健康"]
+    keywords: ["香港", "保险", "银行", "财富管理", "利率", "美元", "养老", "医疗", "教育", "家族"]
+
+  - name: "硅谷101"
+    xiaoyuzhou_pid: "5e5c52c9418a84a04625e6cc"
+    pillar_hints: ["财富", "健康", "下一代"]
+    keywords: ["长寿", "抗衰", "医疗", "AI", "教育", "美元", "金融", "全球", "家族", "资产"]
+
+  - name: "面基"
+    xiaoyuzhou_pid: "63564c1a03594a3d74c04868"
+    pillar_hints: ["财富", "传承"]
+    keywords: ["配置", "宏观", "利率", "美元", "港股", "红利", "保险", "养老", "家庭", "周期"]
+
+  - name: "纵横四海"
+    xiaoyuzhou_pid: "626b46ea9cbbf0451cf5a962"
+    pillar_hints: ["健康", "下一代", "财富"]
+    keywords: ["长寿", "睡眠", "健康", "衰老", "习惯", "金钱", "决策", "心理", "孩子", "教育"]
+
+  - name: "起朱楼宴宾客"
+    xiaoyuzhou_pid: "61933ace1b4320461e91fd55"
+    pillar_hints: ["财富", "传承", "竞品与监管"]
+    keywords: ["香港", "家族", "财富", "出海", "跨境", "利率", "信托", "一代", "传承", "宏观"]
