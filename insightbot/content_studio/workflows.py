@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import json
+import os
+from pathlib import Path
 import re
 import time
 from typing import Any, Callable, Literal
@@ -23,6 +25,72 @@ from .tenants import TenantConfig
 
 WorkflowName = Literal["angle", "draft", "qc", "interview", "refine"]
 LLMCaller = Callable[..., tuple[str, dict[str, Any]]]
+StreamCaller = Callable[..., tuple[str, dict[str, Any]]]
+
+DASHSCOPE_CHAT_ENDPOINT = "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
+DASHSCOPE_CREDENTIAL_PATHS: tuple[Path, ...] = (
+    Path.home() / ".config/automationhub/vendors.env",
+    Path.home() / ".config/automationhub/dashscope.env",
+)
+DMX_FALLBACK_MODEL = "deepseek-v4.1-flash-1017"
+
+
+def _load_dashscope_key() -> str | None:
+    """Load DashScope API key from env or local chmod-600 vendors.env (returns None if unavailable)."""
+    for env_var in ("CONTENT_STUDIO_DASHSCOPE_API_KEY", "DASHSCOPE_API_KEY"):
+        val = os.environ.get(env_var, "").strip()
+        if val:
+            return val
+    for path in DASHSCOPE_CREDENTIAL_PATHS:
+        if not path.is_file():
+            continue
+        try:
+            for raw_line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, _, v = line.partition("=")
+                if k.strip() == "DASHSCOPE_API_KEY":
+                    val = v.strip().strip('"').strip("'")
+                    if val:
+                        return val
+        except OSError:
+            continue
+    return None
+
+
+def _resolve_provider_targets(model: str) -> list[dict[str, Any]]:
+    """Build ordered provider list: Aliyun Bailian direct (enable_thinking=False) -> DMXAPI fallback."""
+    targets: list[dict[str, Any]] = []
+    ds_key = _load_dashscope_key()
+    if ds_key:
+        targets.append(
+            {
+                "provider": "dashscope",
+                "endpoint": DASHSCOPE_CHAT_ENDPOINT,
+                "api_key": ds_key,
+                "model": model or "deepseek-v4.1-flash-1214",
+                "extra_body": {"enable_thinking": False},
+            }
+        )
+    try:
+        dmx_key = _load_api_key()
+    except LLMError:
+        dmx_key = ""
+    if dmx_key:
+        dmx_model = DMX_FALLBACK_MODEL if (model or "").startswith("deepseek-v4.1-flash-1214") else (model or DMX_FALLBACK_MODEL)
+        targets.append(
+            {
+                "provider": "dmxapi",
+                "endpoint": CHAT_ENDPOINT,
+                "api_key": dmx_key,
+                "model": dmx_model,
+                "extra_body": {},
+            }
+        )
+    if not targets:
+        raise LLMError("No LLM API key configured (checked DASHSCOPE_API_KEY and DMXAPI_KEY)")
+    return targets
 
 
 @dataclass
@@ -63,66 +131,160 @@ class WorkflowResult:
         }
 
 
-def call_dmx_markdown(
+def call_studio_llm(
     instructions: str,
     prompt: str,
     *,
-    model: str = "deepseek-v4.1-flash-1017",
-    max_output_tokens: int = 6144,
+    model: str = "deepseek-v4.1-flash-1214",
+    max_output_tokens: int = 4096,
     temperature: float = 0.35,
-    timeout: int = 160,
-    retries: int = 3,
+    timeout: int = 120,
+    retries: int = 2,
 ) -> tuple[str, dict[str, Any]]:
-    """Call DMXAPI OpenAI-compatible chat completions endpoint returning Markdown text."""
-    api_key = _load_api_key()
-    body: dict[str, Any] = {
-        "model": model,
-        "messages": [
-            {"role": "system", "content": instructions},
-            {"role": "user", "content": prompt},
-        ],
-        "max_tokens": int(max_output_tokens),
-        "temperature": temperature,
-    }
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-        "User-Agent": "InsightBot-ContentStudio/0.1",
-    }
-
-    started = time.monotonic()
+    """Call Aliyun Bailian direct (enable_thinking=False) with automatic DMXAPI fallback."""
+    targets = _resolve_provider_targets(model)
     last_err: Exception | None = None
-    for attempt in range(1, retries + 1):
+
+    for target in targets:
+        body: dict[str, Any] = {
+            "model": target["model"],
+            "messages": [
+                {"role": "system", "content": instructions},
+                {"role": "user", "content": prompt},
+            ],
+            "max_tokens": int(max_output_tokens),
+            "temperature": temperature,
+            **target["extra_body"],
+        }
+        headers = {
+            "Authorization": f"Bearer {target['api_key']}",
+            "Content-Type": "application/json",
+            "User-Agent": "InsightBot-ContentStudio/0.2",
+        }
+        started = time.monotonic()
+        for attempt in range(1, retries + 1):
+            payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            req = urllib.request.Request(target["endpoint"], data=payload, headers=headers, method="POST")
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                choices = data.get("choices") or []
+                if not choices:
+                    raise LLMError(f"{target['provider']} returned empty choices")
+                content = ((choices[0].get("message") or {}).get("content") or "").strip()
+                if not content:
+                    raise LLMError(f"{target['provider']} returned empty content")
+                usage = data.get("usage") or {}
+                meta = {
+                    "provider": target["provider"],
+                    "model": data.get("model") or target["model"],
+                    "elapsed_s": round(time.monotonic() - started, 2),
+                    "prompt_tokens": usage.get("prompt_tokens"),
+                    "completion_tokens": usage.get("completion_tokens"),
+                }
+                return content, meta
+            except urllib.error.HTTPError as err:
+                detail = err.read().decode("utf-8", errors="replace")[:320]
+                last_err = LLMError(f"{target['provider']} HTTP {err.code}: {detail}")
+                if err.code not in RETRYABLE_HTTP or attempt == retries:
+                    break
+            except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, LLMError) as err:
+                last_err = err if isinstance(err, LLMError) else LLMError(f"{target['provider']} {type(err).__name__}: {err}")
+                if attempt == retries:
+                    break
+            time.sleep(min(1.5 * attempt, 4.0))
+    raise last_err or LLMError("Studio LLM call failed")
+
+
+def stream_studio_llm(
+    instructions: str,
+    prompt: str,
+    *,
+    on_delta: Callable[[str], None] | None = None,
+    model: str = "deepseek-v4.1-flash-1214",
+    max_output_tokens: int = 4096,
+    temperature: float = 0.35,
+    timeout: int = 120,
+) -> tuple[str, dict[str, Any]]:
+    """True SSE streaming from Bailian direct (enable_thinking=False) with DMXAPI fallback."""
+    targets = _resolve_provider_targets(model)
+    last_err: Exception | None = None
+
+    for target in targets:
+        body: dict[str, Any] = {
+            "model": target["model"],
+            "messages": [
+                {"role": "system", "content": instructions},
+                {"role": "user", "content": prompt},
+            ],
+            "max_tokens": int(max_output_tokens),
+            "temperature": temperature,
+            "stream": True,
+            **target["extra_body"],
+        }
+        headers = {
+            "Authorization": f"Bearer {target['api_key']}",
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+            "User-Agent": "InsightBot-ContentStudio/0.2",
+        }
+        started = time.monotonic()
+        ttft_s: float | None = None
+        chunks: list[str] = []
+        actual_model = target["model"]
         payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
-        req = urllib.request.Request(CHAT_ENDPOINT, data=payload, headers=headers, method="POST")
+        req = urllib.request.Request(target["endpoint"], data=payload, headers=headers, method="POST")
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            choices = data.get("choices") or []
-            if not choices:
-                raise LLMError("DMXAPI returned empty choices")
-            content = ((choices[0].get("message") or {}).get("content") or "").strip()
-            if not content:
-                raise LLMError("DMXAPI returned empty content")
-            usage = data.get("usage") or {}
-            meta = {
-                "model": data.get("model") or model,
+                for raw_line in resp:
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line or not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        evt = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        continue
+                    if evt.get("model"):
+                        actual_model = str(evt["model"])
+                    choices = evt.get("choices") or []
+                    if not choices:
+                        continue
+                    delta = choices[0].get("delta") or {}
+                    # Explicitly read visible delta.content only (ignore reasoning_content)
+                    piece = delta.get("content")
+                    if piece:
+                        if ttft_s is None:
+                            ttft_s = round(time.monotonic() - started, 2)
+                        chunks.append(piece)
+                        if on_delta is not None:
+                            on_delta(piece)
+            full_text = "".join(chunks).strip()
+            if not full_text:
+                raise LLMError(f"{target['provider']} stream returned empty content")
+            return full_text, {
+                "provider": target["provider"],
+                "model": actual_model,
+                "ttft_s": ttft_s,
                 "elapsed_s": round(time.monotonic() - started, 2),
-                "prompt_tokens": usage.get("prompt_tokens"),
-                "completion_tokens": usage.get("completion_tokens"),
+                "streamed": True,
             }
-            return content, meta
         except urllib.error.HTTPError as err:
             detail = err.read().decode("utf-8", errors="replace")[:320]
-            last_err = LLMError(f"DMXAPI HTTP {err.code}: {detail}")
-            if err.code not in RETRYABLE_HTTP or attempt == retries:
+            last_err = LLMError(f"{target['provider']} HTTP {err.code}: {detail}")
+            if chunks:
                 raise last_err from None
-        except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, LLMError) as err:
-            last_err = err if isinstance(err, LLMError) else LLMError(f"{type(err).__name__}: {err}")
-            if attempt == retries:
+        except (urllib.error.URLError, TimeoutError, OSError, LLMError) as err:
+            last_err = err if isinstance(err, LLMError) else LLMError(f"{target['provider']} {type(err).__name__}: {err}")
+            if chunks:
                 raise last_err from None
-        time.sleep(min(2**attempt, 10))
-    raise last_err or LLMError("DMXAPI call failed")
+    raise last_err or LLMError("Studio LLM streaming failed")
+
+
+# Backwards-compatible alias
+call_dmx_markdown = call_studio_llm
 
 
 def _build_shared_system_prompt(tenant: TenantConfig, kb_context: str) -> str:
@@ -480,10 +642,58 @@ def _extract_revised_draft(markdown: str) -> str:
 
 
 class WorkflowEngine:
-    """Orchestrates the 4 structured editorial workflows with deterministic linter enforcement."""
+    """Orchestrates the structured editorial workflows with streaming + invisible seatbelt linter."""
 
-    def __init__(self, llm_caller: LLMCaller | None = None) -> None:
-        self._llm: LLMCaller = llm_caller or call_dmx_markdown
+    def __init__(
+        self,
+        llm_caller: LLMCaller | None = None,
+        stream_caller: StreamCaller | None = None,
+    ) -> None:
+        self._llm: LLMCaller = llm_caller or call_studio_llm
+        if stream_caller is not None:
+            self._stream_llm: StreamCaller = stream_caller
+        elif llm_caller is not None:
+            def _mock_stream(
+                instructions: str,
+                prompt: str,
+                *,
+                on_delta: Callable[[str], None] | None = None,
+                **kwargs: Any,
+            ) -> tuple[str, dict[str, Any]]:
+                text, meta = llm_caller(instructions, prompt, **kwargs)
+                if on_delta is not None and text:
+                    step = max(24, len(text) // 4)
+                    for i in range(0, len(text), step):
+                        on_delta(text[i : i + step])
+                return text, meta
+
+            self._stream_llm = _mock_stream
+        else:
+            self._stream_llm = stream_studio_llm
+
+    def _invoke(
+        self,
+        instructions: str,
+        prompt: str,
+        *,
+        model: str,
+        max_output_tokens: int,
+        on_delta: Callable[[str], None] | None = None,
+    ) -> tuple[str, dict[str, Any]]:
+        if on_delta is not None:
+            return self._stream_llm(
+                instructions,
+                prompt,
+                on_delta=on_delta,
+                model=model,
+                max_output_tokens=max_output_tokens,
+            )
+        return self._llm(
+            instructions,
+            prompt,
+            model=model,
+            max_output_tokens=max_output_tokens,
+        )
 
     def run_angle(
         self,
@@ -492,6 +702,7 @@ class WorkflowEngine:
         source_text: str,
         target_pillar: str = "",
         target_column: str = "",
+        on_delta: Callable[[str], None] | None = None,
     ) -> WorkflowResult:
         if not source_text or not source_text.strip():
             raise ValueError("source_text 不能为空")
@@ -521,11 +732,12 @@ class WorkflowEngine:
    - **合规提醒**：1 句该切口必守的红线提示（如分红非保证 / 不含内地 / 不推产品 / 严禁点名同业）
 3. **历史撞题核查**：使用 `## 历史撞题核查` 标题，对照知识库中的《历史已发小红书笔记摘要》，列出最相近的 0–2 篇历史已发帖标题与日期，并说明本次切口如何形成差异化。"""
 
-        md, meta = self._llm(
+        md, meta = self._invoke(
             system_prompt,
             user_prompt,
             model=tenant.default_model,
-            max_output_tokens=5120,
+            max_output_tokens=3072,
+            on_delta=on_delta,
         )
         linter = get_linter(tenant.linter_name)
         lint_report = linter(
@@ -557,6 +769,8 @@ class WorkflowEngine:
         content_type: str = "刊物图文",
         pages: int = 6,
         pillar: str = "",
+        on_delta: Callable[[str], None] | None = None,
+        on_status: Callable[[str], None] | None = None,
     ) -> WorkflowResult:
         if not brief_text or not brief_text.strip():
             raise ValueError("brief_text 不能为空")
@@ -590,11 +804,12 @@ class WorkflowEngine:
 - 如提及分红/红利/实现率，必须写明「非保证」；如引用永明亚洲调研（52%/59%/77%），必须写明「不含中国内地」与子组分母。
 - 知识库和 Brief 均未出现的数字一律标注 `[待核]`。"""
 
-        md, meta = self._llm(
+        md, meta = self._invoke(
             system_prompt,
             user_prompt,
             model=tenant.default_model,
-            max_output_tokens=6144,
+            max_output_tokens=3584,
+            on_delta=on_delta,
         )
 
         linter = get_linter(tenant.linter_name)
@@ -608,17 +823,19 @@ class WorkflowEngine:
         final_md = md
         final_lint = initial_lint
 
-        # Deterministic post-generation guard: 1 automatic rewrite pass if ANY RED rule triggers
+        # Invisible seatbelt: fast targeted surgical fix if ANY RED rule triggers
         if initial_lint.verdict == "RED":
             rewrite_attempted = True
+            if on_status is not None:
+                on_status("正在顺手修正几处合规表达…")
             red_items = "\n".join(
                 f"- [{f.rule_id}] 命中 `{f.matched}`：{f.message} → 改法：{f.fix_hint}"
                 for f in initial_lint.findings
                 if f.severity == "RED"
             )
-            rewrite_prompt = f"""你刚才生成的初稿触发了以下 **确定性合规 RED 阻断项**，请执行最小改动合规重写，**彻底消除所有 RED 问题**，同时完整保留原有栏目纯文字结构与「清透的百年内行」语感（不要添加任何视觉/配色建议）：
+            rewrite_prompt = f"""请对下方成稿做**最小改动定点合规修复**：仅修改列出的 RED 违规句，**完整保留原有所有二级/三级标题、P1–PN 零小字结构与其余文字**，不要添加任何设计或配色建议。
 
-### 必须修复的 RED 阻断项
+### 必须定点修正的 RED 阻断项
 {red_items}
 
 ### 原初稿
@@ -630,7 +847,7 @@ class WorkflowEngine:
                 system_prompt,
                 rewrite_prompt,
                 model=tenant.default_model,
-                max_output_tokens=6144,
+                max_output_tokens=3072,
             )
             if rewritten_md.strip():
                 final_md = rewritten_md.strip()
@@ -667,8 +884,10 @@ class WorkflowEngine:
         column: str = "",
         content_type: str = "刊物图文",
         source_context: str = "",
+        on_delta: Callable[[str], None] | None = None,
+        on_status: Callable[[str], None] | None = None,
     ) -> WorkflowResult:
-        """Surgical single-pass draft refinement with pure-copy rules and RED auto-rewrite."""
+        """Surgical single-pass draft refinement with pure-copy rules and invisible seatbelt fix."""
         if not current_draft or not current_draft.strip():
             raise ValueError("current_draft 不能为空")
         if not instruction or not instruction.strip():
@@ -677,7 +896,7 @@ class WorkflowEngine:
         chosen_col = column.strip() or (tenant.columns[0] if tenant.columns else "")
         chosen_type = content_type.strip() or "刊物图文"
 
-        kb = build_workflow_kb_context(tenant, "draft", column=chosen_col)
+        kb = build_workflow_kb_context(tenant, "refine", column=chosen_col)
         system_prompt = _build_shared_system_prompt(tenant, kb["context_text"])
         ctx_block = (
             f"\n### 原始事实参考材料（用于保持事实一致，严禁编造新数字）\n```text\n{source_context.strip()}\n```\n"
@@ -703,11 +922,12 @@ class WorkflowEngine:
 - 严禁点名提及同业竞品；严禁删掉必要的合规脚注（如分红非保证、不含中国内地口径、香港永明金融有限公司评级主体等）；未核实数字一律标 `[待核]`。
 - 请直接输出微调后的完整纯文字成稿，不要解释修改过程。"""
 
-        md, meta = self._llm(
+        md, meta = self._invoke(
             system_prompt,
             user_prompt,
             model=tenant.default_model,
-            max_output_tokens=6144,
+            max_output_tokens=3584,
+            on_delta=on_delta,
         )
 
         linter = get_linter(tenant.linter_name)
@@ -724,14 +944,16 @@ class WorkflowEngine:
 
         if initial_lint.verdict == "RED":
             rewrite_attempted = True
+            if on_status is not None:
+                on_status("正在顺手修正一处合规表达…")
             red_items = "\n".join(
                 f"- [{f.rule_id}] 命中 `{f.matched}`：{f.message} → 改法：{f.fix_hint}"
                 for f in initial_lint.findings
                 if f.severity == "RED"
             )
-            rewrite_prompt = f"""你刚才微调后的稿件触发了以下 **确定性合规 RED 阻断项**，请做最小改动合规重写，彻底消除所有 RED 问题并保留本次微调效果与纯文字结构（不要添加任何视觉/配色建议）：
+            rewrite_prompt = f"""请对下方微调后的稿件做**最小改动定点合规修复**：仅修正列出的 RED 违规句，保留本次微调效果及原有 `##` / `### P1..PN` 零小字结构。
 
-### 必须修复的 RED 阻断项
+### 必须定点修正的 RED 阻断项
 {red_items}
 
 ### 当前稿件
@@ -742,7 +964,7 @@ class WorkflowEngine:
                 system_prompt,
                 rewrite_prompt,
                 model=tenant.default_model,
-                max_output_tokens=6144,
+                max_output_tokens=3072,
             )
             if rewritten_md.strip():
                 final_md = rewritten_md.strip()
@@ -778,6 +1000,7 @@ class WorkflowEngine:
         review_gate: str = "成品送审",
         content_type: str = "刊物图文",
         source_context: str = "",
+        on_delta: Callable[[str], None] | None = None,
     ) -> WorkflowResult:
         if not draft_text or not draft_text.strip():
             raise ValueError("draft_text 不能为空")
@@ -845,11 +1068,12 @@ class WorkflowEngine:
 8. **固定尾注**（必须原样保留在末尾）：
    `> 内部 QC 结论，正式品牌、合规与权利审批由相应负责人确认。`"""
 
-        md, meta = self._llm(
+        md, meta = self._invoke(
             system_prompt,
             user_prompt,
             model=tenant.default_model,
-            max_output_tokens=6144,
+            max_output_tokens=4096,
+            on_delta=on_delta,
         )
 
         # Deterministic RED lock: LLM output can NEVER downgrade a Stage-1 RED verdict!
@@ -892,6 +1116,7 @@ class WorkflowEngine:
         interviewee_role: str,
         topic: str,
         target_column: str = "",
+        on_delta: Callable[[str], None] | None = None,
     ) -> WorkflowResult:
         if not topic or not topic.strip():
             raise ValueError("topic 不能为空")
@@ -918,11 +1143,12 @@ class WorkflowEngine:
    - **脱敏与合规边界 (`compliance_boundary`)**：采访与后续成稿时须提醒的避雷点（如理赔彻底匿名、不承诺时效、不比拼单年演示收益、分红非保证等）
 3. **给客户的会前约采微信模板**：严格 **≤120 字**，礼貌、省时、可直接复制发给客户对接人约采。"""
 
-        md, meta = self._llm(
+        md, meta = self._invoke(
             system_prompt,
             user_prompt,
             model=tenant.default_model,
-            max_output_tokens=4096,
+            max_output_tokens=3072,
+            on_delta=on_delta,
         )
         linter = get_linter(tenant.linter_name)
         lint_report = linter(

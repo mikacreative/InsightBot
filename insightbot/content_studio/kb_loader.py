@@ -121,7 +121,13 @@ def _read_kb_file(tenant: TenantConfig, filename: str) -> str:
     return fp.read_text(encoding="utf-8", errors="replace").strip()
 
 
-def extract_column_demos(demos_md: str, column: str = "", *, max_chars: int = 3800) -> str:
+def extract_column_demos(
+    demos_md: str,
+    column: str = "",
+    *,
+    max_chars: int = 3800,
+    max_demos: int = 2,
+) -> str:
     """Selectively extract 1-2 column-matched demo excerpts from 06_column_demos_sanitized.md."""
     if not demos_md:
         return ""
@@ -133,16 +139,34 @@ def extract_column_demos(demos_md: str, column: str = "", *, max_chars: int = 38
     if column:
         matched = [s for s in sections if column in s]
         if matched:
-            combined = "\n\n---\n\n".join(matched[:2])
+            combined = "\n\n---\n\n".join(matched[: max(1, max_demos)])
             return combined[:max_chars]
 
-    # Fallback: first non-preamble demo section or compact head
     demo_like = [s for s in sections if re.search(r"(?:Demo|样稿|P1|封面)", s, re.I)]
     picked = demo_like[0] if demo_like else sections[0]
     return picked[:max_chars]
 
 
-def format_posts_summary_compact(raw_json: str, *, max_items: int = 45) -> str:
+def _condense_brand_voice(voice_md: str, *, max_chars: int = 2400) -> str:
+    """Trim 03_brand_voice.md to core voice rules & dual litmus tests (<= max_chars) for fast writing prompts."""
+    text = (voice_md or "").strip()
+    if not text or len(text) <= max_chars:
+        return text
+    # Drop long before/after examples appendix first if present
+    cut = re.search(r"(?m)^#{1,2}\s*(?:改写示例|参考示例|Examples|Before\s*/\s*After)", text, re.I)
+    if cut and cut.start() > 400:
+        text = text[: cut.start()].strip()
+    if len(text) <= max_chars:
+        return text
+    # Cut cleanly on paragraph boundary
+    trimmed = text[:max_chars]
+    last_nl = trimmed.rfind("\n")
+    if last_nl > max_chars // 2:
+        trimmed = trimmed[:last_nl]
+    return trimmed.strip()
+
+
+def format_posts_summary_compact(raw_json: str, *, max_items: int = 25) -> str:
     """Format 07_posts_published_summary.json into a compact dedup table for /angle."""
     if not raw_json:
         return ""
@@ -169,70 +193,62 @@ def format_posts_summary_compact(raw_json: str, *, max_items: int = 45) -> str:
 
 def build_workflow_kb_context(
     tenant: TenantConfig,
-    workflow: Literal["angle", "draft", "qc", "interview"],
+    workflow: Literal["angle", "draft", "refine", "qc", "interview"],
     *,
     column: str = "",
 ) -> dict[str, Any]:
-    """Selectively route KB files to stay inside the ~13k-21k token sweet spot."""
+    """Selectively route KB files: lean ~4k-5k token writing prefix for speed + full KB for QC."""
     status = get_kb_status(tenant)
     chunks: list[str] = []
     loaded_files: list[str] = []
-
-    core_map: dict[str, tuple[str, ...]] = {
-        "angle": (
-            "01_brand_facts_verified.md",
-            "02_compliance_redlines.md",
-            "03_brand_voice.md",
-            "04_editorial_positioning_5columns.md",
-            "08_hnw_strategy_synthesis.md",
-        ),
-        "draft": (
-            "01_brand_facts_verified.md",
-            "02_compliance_redlines.md",
-            "03_brand_voice.md",
-            "04_editorial_positioning_5columns.md",
-            "05_qc_rubric.md",
-            "08_hnw_strategy_synthesis.md",
-        ),
-        "qc": (
-            "01_brand_facts_verified.md",
-            "02_compliance_redlines.md",
-            "03_brand_voice.md",
-            "04_editorial_positioning_5columns.md",
-            "05_qc_rubric.md",
-        ),
-        "interview": (
-            "01_brand_facts_verified.md",
-            "02_compliance_redlines.md",
-            "03_brand_voice.md",
-            "04_editorial_positioning_5columns.md",
-            "08_hnw_strategy_synthesis.md",
-        ),
-    }
-
     verified_facts_text = ""
-    for fname in core_map.get(workflow, ()):
-        content = _read_kb_file(tenant, fname)
-        if content:
-            chunks.append(f"<!-- KB:{fname} -->\n{content}")
-            loaded_files.append(fname)
-            if fname == "01_brand_facts_verified.md":
-                verified_facts_text = content
 
-    if workflow == "draft":
-        demos_raw = _read_kb_file(tenant, "06_column_demos_sanitized.md")
-        if demos_raw:
-            excerpt = extract_column_demos(demos_raw, column=column)
-            if excerpt:
-                chunks.append(f"<!-- KB:06_column_demos_sanitized.md (matched:{column or 'default'}) -->\n{excerpt}")
-                loaded_files.append("06_column_demos_sanitized.md")
+    if workflow == "qc":
+        # Full QC rubric & reference pack for on-demand review mode
+        for fname in (
+            "01_brand_facts_verified.md",
+            "02_compliance_redlines.md",
+            "03_brand_voice.md",
+            "04_editorial_positioning_5columns.md",
+            "05_qc_rubric.md",
+        ):
+            content = _read_kb_file(tenant, fname)
+            if content:
+                chunks.append(f"<!-- KB:{fname} -->\n{content}")
+                loaded_files.append(fname)
+                if fname == "01_brand_facts_verified.md":
+                    verified_facts_text = content
+    else:
+        # Stable lean writing prefix (~4k-5k tokens) for Bailian prefix caching & fast TTFT
+        for fname in ("01_brand_facts_verified.md", "02_compliance_redlines.md"):
+            content = _read_kb_file(tenant, fname)
+            if content:
+                chunks.append(f"<!-- KB:{fname} -->\n{content}")
+                loaded_files.append(fname)
+                if fname == "01_brand_facts_verified.md":
+                    verified_facts_text = content
 
-    if workflow == "angle":
-        posts_raw = _read_kb_file(tenant, "07_posts_published_summary.json")
-        compact_posts = format_posts_summary_compact(posts_raw)
-        if compact_posts:
-            chunks.append(compact_posts)
-            loaded_files.append("07_posts_published_summary.json")
+        voice_raw = _read_kb_file(tenant, "03_brand_voice.md")
+        if voice_raw:
+            condensed = _condense_brand_voice(voice_raw, max_chars=2400)
+            if condensed:
+                chunks.append(f"<!-- KB:03_brand_voice.md (lean) -->\n{condensed}")
+                loaded_files.append("03_brand_voice.md")
+
+        if workflow in ("draft", "refine"):
+            demos_raw = _read_kb_file(tenant, "06_column_demos_sanitized.md")
+            if demos_raw:
+                excerpt = extract_column_demos(demos_raw, column=column, max_chars=1800, max_demos=1)
+                if excerpt:
+                    chunks.append(f"<!-- KB:06_column_demos_sanitized.md (matched:{column or 'default'}) -->\n{excerpt}")
+                    loaded_files.append("06_column_demos_sanitized.md")
+
+        if workflow == "angle":
+            posts_raw = _read_kb_file(tenant, "07_posts_published_summary.json")
+            compact_posts = format_posts_summary_compact(posts_raw, max_items=25)
+            if compact_posts:
+                chunks.append(compact_posts)
+                loaded_files.append("07_posts_published_summary.json")
 
     context_text = "\n\n---\n\n".join(chunks)
     return {

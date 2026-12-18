@@ -12,7 +12,7 @@ project_state_dir: "~/.local/state/insightbot-adaptive/projects/sunlife"
 seeds_path: "~/.local/state/insightbot-adaptive/projects/sunlife/exports/seeds_latest.json"
 
 linter_name: "sunlife"
-default_model: "deepseek-v4.1-flash-1017"
+default_model: "deepseek-v4.1-flash-1214"
 
 pillars:
   - "财富"

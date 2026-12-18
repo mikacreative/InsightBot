@@ -35,10 +35,13 @@ from insightbot.content_studio.kb_loader import (
 from insightbot.content_studio.linters import get_linter, lint_sunlife
 from insightbot.content_studio.tenants import TenantConfig, TenantRegistry
 from insightbot.content_studio.workflows import (
+    DASHSCOPE_CHAT_ENDPOINT,
     WorkflowEngine,
     _extract_revised_draft,
     _parse_angles,
     _parse_note_structure,
+    call_studio_llm,
+    stream_studio_llm,
 )
 
 
@@ -537,6 +540,7 @@ def test_default_tenant_yaml_and_env_overrides(tmp_path: Path, monkeypatch: pyte
     sl = reg.get("sunlife")
     assert sl is not None
     assert sl.linter_name == "sunlife"
+    assert sl.default_model == "deepseek-v4.1-flash-1214"
     assert len(sl.pillars) == 5
     assert len(sl.columns) == 5
     assert "家业有明方" in sl.columns
@@ -551,16 +555,24 @@ def test_kb_selective_routing_and_missing_fallback(studio_env: dict[str, Any], t
     assert status["ready_count"] == 8
     assert status["missing_files"] == []
 
-    # Draft routes column-matched demo only (家业有明方, not 保障有明解)
+    # Lean writing KB: draft/angle/refine exclude 05_qc_rubric.md & 08_hnw_strategy_synthesis.md
     draft_ctx = build_workflow_kb_context(sunlife, "draft", column="家业有明方")
     assert "Demo 1 · 家业有明方" in draft_ctx["context_text"]
     assert "Demo 2 · 保障有明解" not in draft_ctx["context_text"]
+    assert "05_qc_rubric.md" not in draft_ctx["loaded_files"]
+    assert "08_hnw_strategy_synthesis.md" not in draft_ctx["loaded_files"]
     assert "07_posts_published_summary.json" not in draft_ctx["loaded_files"]
 
-    # Angle includes compact posts summary for dedup
+    # Angle includes compact posts summary for dedup, excludes 05_qc_rubric.md
     angle_ctx = build_workflow_kb_context(sunlife, "angle")
     assert "高净值家庭传承规划的三道认知盲区" in angle_ctx["context_text"]
     assert "07_posts_published_summary.json" in angle_ctx["loaded_files"]
+    assert "05_qc_rubric.md" not in angle_ctx["loaded_files"]
+    assert "08_hnw_strategy_synthesis.md" not in angle_ctx["loaded_files"]
+
+    # QC keeps full 05_qc_rubric.md
+    qc_ctx = build_workflow_kb_context(sunlife, "qc")
+    assert "05_qc_rubric.md" in qc_ctx["loaded_files"]
 
     # Missing KB falls back gracefully
     empty_tenant = TenantConfig(
@@ -774,7 +786,8 @@ class TestWorkflows:
             pages=6,
         )
         assert len(calls) == 2
-        assert "必须修复的 RED 阻断项" in calls[1]
+        assert "RED 阻断项" in calls[1]
+        assert "最小改动定点合规修复" in calls[1]
         assert "报告解读" in calls[0]
         assert res.rewrite_attempted is True
         assert res.initial_lint_verdict == "RED"
@@ -1273,7 +1286,7 @@ def test_direction_b_mirror_ui_static_contract() -> None:
     app_js = (Path(__file__).resolve().parent.parent / "insightbot" / "content_studio" / "static" / "app.js").read_text(
         encoding="utf-8"
     )
-    # Removed tech jargon, redundant controls, heavy mini-cards, Step 2 card clutter, and card kickers must stay absent
+    # Removed tech jargon, redundant controls, heavy mini-cards, Step 2 card clutter, green compliance badge, and card kickers must stay absent
     for removed in (
         "即时红线预检",
         "原始 Markdown",
@@ -1286,9 +1299,10 @@ def test_direction_b_mirror_ui_static_contract() -> None:
         "quick-cards-grid",
         "angle-card-outline",
         "查看备选标题与完整说明",
+        "合规绿灯",
     ):
         assert removed not in app_js, f"Removed/forbidden UI element still present in app.js: {removed}"
-    # Core Direction B Creator Split Canvas markers must be present
+    # Core Direction B Creator Split Canvas + SSE Streaming + Invisible Seatbelt markers must be present
     for required in (
         "永明小红书创作台",
         "写一篇新笔记",
@@ -1321,5 +1335,134 @@ def test_direction_b_mirror_ui_static_contract() -> None:
         "只复制干净终稿",
         "改稿复核 / 补充背景（可选）",
         "cs_recent_runs_v1",
+        "consumeWorkflowStream",
+        "/api/stream/",
+        "scheduleSilentSeatbeltCheck",
+        "点一下自动改合规",
+        "需要把关外包稿、KOL 稿或终稿时按需使用",
     ):
         assert required in app_js, f"Missing expected Direction B UI element in app.js: {required}"
+
+
+def test_dashscope_primary_enable_thinking_false_dmx_fallback_and_stream(monkeypatch: pytest.MonkeyPatch) -> None:
+    import urllib.error
+    import urllib.request
+
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "test-ds-key")
+    monkeypatch.setenv("DMXAPI_KEY", "test-dmx-key")
+
+    seen_requests: list[tuple[str, dict[str, Any]]] = []
+
+    class FakeResp:
+        def __init__(self, body_bytes: bytes) -> None:
+            self._buf = io.BytesIO(body_bytes)
+
+        def read(self) -> bytes:
+            return self._buf.read()
+
+        def __iter__(self):
+            return iter(self._buf.readlines())
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args: Any):
+            return False
+
+    # 1. Non-streaming primary hits DashScope with enable_thinking: False
+    def fake_urlopen_ds(req: urllib.request.Request, timeout: int = 120):
+        payload = json.loads(req.data.decode("utf-8"))
+        seen_requests.append((req.full_url, payload))
+        resp_obj = {"model": "deepseek-v4.1-flash-1214", "choices": [{"message": {"content": "清透成稿"}}]}
+        return FakeResp(json.dumps(resp_obj).encode("utf-8"))
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen_ds)
+    text, meta = call_studio_llm("sys", "usr", model="deepseek-v4.1-flash-1214")
+    assert text == "清透成稿"
+    assert meta["provider"] == "dashscope"
+    assert seen_requests[0][0] == DASHSCOPE_CHAT_ENDPOINT
+    assert seen_requests[0][1]["enable_thinking"] is False
+
+    # 2. Automatic fallback to DMXAPI when DashScope returns 503
+    seen_requests.clear()
+
+    def fake_urlopen_fallback(req: urllib.request.Request, timeout: int = 120):
+        payload = json.loads(req.data.decode("utf-8"))
+        seen_requests.append((req.full_url, payload))
+        if req.full_url == DASHSCOPE_CHAT_ENDPOINT:
+            raise urllib.error.HTTPError(req.full_url, 503, "Service Unavailable", {}, io.BytesIO(b"busy"))
+        resp_obj = {"model": "deepseek-v4.1-flash-1017", "choices": [{"message": {"content": "兜底成稿"}}]}
+        return FakeResp(json.dumps(resp_obj).encode("utf-8"))
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen_fallback)
+    text_fb, meta_fb = call_studio_llm("sys", "usr", model="deepseek-v4.1-flash-1214", retries=1)
+    assert text_fb == "兜底成稿"
+    assert meta_fb["provider"] == "dmxapi"
+    assert seen_requests[-1][1]["model"] == "deepseek-v4.1-flash-1017"
+
+    # 3. SSE stream ignores reasoning_content and emits only delta.content
+    sse_lines = (
+        b'data: {"choices":[{"delta":{"reasoning_content":"hidden thought"}}]}\n\n'
+        b'data: {"model":"deepseek-v4.1-flash-1214","choices":[{"delta":{"content":"hello "}}]}\n\n'
+        b'data: {"choices":[{"delta":{"content":"world"}}]}\n\n'
+        b"data: [DONE]\n\n"
+    )
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=120: FakeResp(sse_lines))
+    deltas: list[str] = []
+    stream_text, stream_meta = stream_studio_llm("sys", "usr", on_delta=deltas.append)
+    assert stream_text == "hello world"
+    assert deltas == ["hello ", "world"]
+    assert stream_meta["streamed"] is True
+
+
+def test_sse_stream_draft_endpoint(studio_env: dict[str, Any]) -> None:
+    sample_md = (
+        "## 备选标题\n- 房产写 99% 为什么还不够？\n\n"
+        "## 逐页上屏文字\n"
+        "### P1\n**主标**：房产写 99% 为什么还不够？\n**正文**：登记比例只是起点。\n\n"
+        "### P2\n**主标**：规则先于比例\n**正文**：香港永明扎根香港逾 130 年，看重书面约定与留痕。\n\n"
+        "## 小红书正文\n第一步先分清公示与内部约定。\n\n"
+        "## 话题标签\n#家业有明方 #SunLife永明\n\n"
+        "## 合规与口径脚注\n注：本文仅供规划参考，不构成产品推荐。\n\n"
+        "## 顾问私域转发参考\n克制实用的家业自查思路。\n"
+    )
+
+    app = create_app(
+        registry=studio_env["registry"],
+        user_store=studio_env["users"],
+        sessions=studio_env["sessions"],
+        audit=studio_env["audit"],
+        llm_caller=lambda i, p, **kw: (sample_md, {"model": "mock-fast", "elapsed_s": 0.1}),
+    )
+    client = TestClient(app)
+    csrf = {CSRF_HEADER_NAME: "1"}
+    assert (
+        client.post(
+            "/studio/sunlife/api/auth/login",
+            headers=csrf,
+            json={"username": "annie", "password": "editor-password-123"},
+        ).status_code
+        == 200
+    )
+
+    r = client.post(
+        "/studio/sunlife/api/stream/draft",
+        headers=csrf,
+        json={"brief_text": "房产 99% 规则拆解", "column": "家业有明方", "content_type": "刊物图文"},
+    )
+    assert r.status_code == 200
+    assert r.headers["content-type"].startswith("text/event-stream")
+    assert r.headers.get("x-accel-buffering") == "no"
+    assert r.headers.get("cache-control") == "no-cache"
+
+    raw = r.text
+    assert "event: status\n" in raw
+    assert "event: delta\n" in raw
+    assert "event: done\n" in raw
+
+    done_blocks = [b for b in raw.split("\n\n") if b.startswith("event: done\n")]
+    assert len(done_blocks) == 1
+    done_data = json.loads(done_blocks[0].split("data:", 1)[1].strip())
+    assert done_data["workflow"] == "draft"
+    assert done_data["final_verdict"] == "GREEN"
+    assert len(done_data["note"]["cards"]) == 2

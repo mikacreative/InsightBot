@@ -65,15 +65,16 @@
     deepQuickOffset: 0,
     running: false,
     runningMessage: "",
+    streamingText: "",
 
     // Step 2 angles
     angleResult: null,
 
-    // Step 3 note mirror canvas (live editable copy)
+    // Step 3 note mirror canvas (live editable copy + invisible seatbelt)
     draftResult: null,
     note: null, // { titles, selectedTitleIdx, cards: [{p, headline, body}], caption, tags, footnote, icebreaker }
     activeCardIdx: 0,
-    showLintPop: false,
+    seatbeltRedFindings: [],
     refineInput: "",
 
     // Review (QC) state
@@ -140,6 +141,158 @@
       throw new Error(data.detail || `请求失败 (${resp.status})`);
     }
     return data;
+  }
+
+  async function consumeWorkflowStream(workflow, payload, { onStatus, onDelta } = {}) {
+    const resp = await fetch(`${BASE}/api/stream/${workflow}`, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: {
+        [CSRF_HEADER]: "1",
+        "Content-Type": "application/json",
+        Accept: "text/event-stream",
+      },
+      body: JSON.stringify(payload),
+    });
+    if (resp.status === 401 && state.mode !== "login") {
+      window.location.href = `${BASE}/login`;
+      throw new Error("登录状态已失效，请重新登录");
+    }
+    if (!resp.ok) {
+      const errData = await resp.json().catch(() => ({}));
+      throw new Error(errData.detail || `请求失败 (${resp.status})`);
+    }
+    // Graceful fallback if ReadableStream is not supported
+    if (!resp.body || typeof resp.body.getReader !== "function") {
+      return apiFetch(`/api/run/${workflow}`, { method: "POST", body: payload });
+    }
+
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buffer = "";
+    let doneResult = null;
+    let streamError = null;
+
+    const handleBlock = (rawBlock) => {
+      const lines = rawBlock.split("\n");
+      let evName = "message";
+      const dataLines = [];
+      for (const ln of lines) {
+        if (ln.startsWith("event:")) evName = ln.slice(6).trim();
+        else if (ln.startsWith("data:")) dataLines.push(ln.slice(5).trim());
+      }
+      if (!dataLines.length) return;
+      let parsed = null;
+      try {
+        parsed = JSON.parse(dataLines.join("\n"));
+      } catch {
+        return;
+      }
+      if (evName === "status" && parsed && parsed.message && onStatus) {
+        onStatus(parsed.message);
+      } else if (evName === "delta" && parsed && parsed.text && onDelta) {
+        onDelta(parsed.text);
+      } else if (evName === "done") {
+        doneResult = parsed;
+      } else if (evName === "error") {
+        streamError = new Error((parsed && parsed.detail) || "生成失败");
+      }
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+      let sepIdx;
+      while ((sepIdx = buffer.indexOf("\n\n")) !== -1) {
+        const block = buffer.slice(0, sepIdx).trim();
+        buffer = buffer.slice(sepIdx + 2);
+        if (block) handleBlock(block);
+      }
+    }
+    const tail = buffer.trim();
+    if (tail) handleBlock(tail);
+    if (streamError) throw streamError;
+    if (!doneResult) throw new Error("流式响应意外中断，请重试");
+    return doneResult;
+  }
+
+  function extractRedFindings(lint) {
+    if (!lint || !Array.isArray(lint.findings)) return [];
+    return lint.findings.filter((f) => f && f.severity === "RED");
+  }
+
+  function updateLiveStreamBox() {
+    const statusEl = document.getElementById("live-stream-status");
+    if (statusEl) statusEl.textContent = state.runningMessage || "正在为你写…";
+    const bodyEl = document.getElementById("live-stream-body");
+    if (bodyEl) {
+      bodyEl.textContent = state.streamingText;
+      bodyEl.scrollTop = bodyEl.scrollHeight;
+    }
+  }
+
+  function renderLiveStreamBlock() {
+    if (!state.running) return "";
+    if (!state.streamingText) {
+      return `<div class="progress-card"><span class="progress-dot"></span><span id="live-stream-status">${esc(state.runningMessage || "正在为你写…")}</span></div>`;
+    }
+    return `
+      <div class="stream-preview-card anim-in">
+        <div class="stream-preview-head">
+          <span class="progress-dot"></span>
+          <span id="live-stream-status">${esc(state.runningMessage || "正在为你写…")}</span>
+        </div>
+        <div id="live-stream-body" class="stream-preview-body">${esc(state.streamingText)}</div>
+      </div>
+    `;
+  }
+
+  let _silentLintTimer = null;
+  function scheduleSilentSeatbeltCheck() {
+    clearTimeout(_silentLintTimer);
+    _silentLintTimer = setTimeout(async () => {
+      if (state.mode !== "write" || state.step !== 3 || !state.note) return;
+      const text = serializeLiveNoteToMarkdown();
+      if (!text.trim()) return;
+      try {
+        const data = await apiFetch("/api/lint", {
+          method: "POST",
+          body: { text, source_text: state.material || "" },
+        });
+        state.seatbeltRedFindings = extractRedFindings(data && data.lint);
+        renderSeatbeltSlot();
+      } catch {
+        // Silent background check never interrupts editing
+      }
+    }, 700);
+  }
+
+  function renderSeatbeltSlot() {
+    const slot = document.getElementById("seatbelt-slot");
+    if (!slot) return;
+    const reds = state.seatbeltRedFindings || [];
+    if (!reds.length) {
+      slot.innerHTML = "";
+      return;
+    }
+    const first = reds[0];
+    const more = reds.length > 1 ? `（另有 ${reds.length - 1} 处）` : "";
+    slot.innerHTML = `
+      <div class="seatbelt-tip anim-in" role="status">
+        <div class="seatbelt-tip-text">
+          小提醒：此处命中「<strong>${esc(first.matched)}</strong>」— ${esc(first.message)}${more}
+        </div>
+        <button type="button" id="btn-seatbelt-autofix" class="seatbelt-fix-btn" ${state.running ? "disabled" : ""}>点一下自动改合规</button>
+      </div>
+    `;
+    const fixBtn = slot.querySelector("#btn-seatbelt-autofix");
+    if (fixBtn) {
+      fixBtn.addEventListener("click", () => {
+        const summary = reds.map((r) => `「${r.matched}」（${r.fix_hint}）`).join("；");
+        runRefineNote(`请仅修正以下合规表达，保留其余内容与零小字结构不变：${summary}`);
+      });
+    }
   }
 
   // Safe client-side Markdown renderer (HTML escaped first)
@@ -377,7 +530,7 @@
       state.activeCardIdx = 0;
       state.selectedColumn = (entry.extra && entry.extra.column) || state.selectedColumn;
       state.contentType = (entry.extra && entry.extra.contentType) || state.contentType;
-      state.showLintPop = entry.result.final_verdict === "RED";
+      state.seatbeltRedFindings = extractRedFindings(entry.result.lint);
       state.mode = "write";
       state.step = 3;
     } else if (entry.kind === "qc") {
@@ -483,7 +636,7 @@
     }
   }
 
-  // ---------------- Workflow API Runners ----------------
+  // ---------------- Workflow API Runners (SSE Streaming) ----------------
   async function runStep1Angles() {
     if (state.running) return;
     if (!state.material.trim()) {
@@ -491,13 +644,26 @@
       return;
     }
     state.running = true;
-    state.runningMessage = "正在按素材厚度拆解 1–4 个有本质差异的小红书切口，约需 25–40 秒…";
+    state.runningMessage = "正在为你拆解切口…";
+    state.streamingText = "";
     renderMainCanvas();
     try {
-      const res = await apiFetch("/api/run/angle", {
-        method: "POST",
-        body: { source_text: state.material },
-      });
+      const res = await consumeWorkflowStream(
+        "angle",
+        { source_text: state.material },
+        {
+          onStatus: (msg) => {
+            state.runningMessage = msg;
+            updateLiveStreamBox();
+          },
+          onDelta: (chunk) => {
+            const firstChunk = !state.streamingText;
+            state.streamingText += chunk;
+            if (firstChunk) renderMainCanvas();
+            else updateLiveStreamBox();
+          },
+        }
+      );
       state.angleResult = res;
       state.step = 2;
       pushHistory("angle", "找切口", res);
@@ -507,6 +673,7 @@
     } finally {
       state.running = false;
       state.runningMessage = "";
+      state.streamingText = "";
       renderApp();
     }
   }
@@ -520,22 +687,35 @@
     const chosenCol = column || state.selectedColumn || (state.tenant.columns || [""])[0] || "";
     state.selectedColumn = chosenCol;
     state.running = true;
-    state.runningMessage = "正在撰写纯文字笔记并通过 18 条品牌与合规红线体检，约需 30–45 秒…";
+    state.runningMessage = "正在为你撰写纯文字笔记…";
+    state.streamingText = "";
     renderMainCanvas();
     try {
-      const res = await apiFetch("/api/run/draft", {
-        method: "POST",
-        body: {
+      const res = await consumeWorkflowStream(
+        "draft",
+        {
           brief_text: briefText,
           column: chosenCol,
           content_type: state.contentType || "刊物图文",
           pages: 6,
         },
-      });
+        {
+          onStatus: (msg) => {
+            state.runningMessage = msg;
+            updateLiveStreamBox();
+          },
+          onDelta: (chunk) => {
+            const firstChunk = !state.streamingText;
+            state.streamingText += chunk;
+            if (firstChunk) renderMainCanvas();
+            else updateLiveStreamBox();
+          },
+        }
+      );
       state.draftResult = res;
       state.note = initEditableNote(res.note);
       state.activeCardIdx = 0;
-      state.showLintPop = res.final_verdict === "RED";
+      state.seatbeltRedFindings = extractRedFindings(res.lint);
       state.step = 3;
       pushHistory("draft", `笔记初稿 · ${chosenCol || "成稿"}`, res, {
         column: chosenCol,
@@ -547,13 +727,16 @@
     } finally {
       state.running = false;
       state.runningMessage = "";
+      state.streamingText = "";
       renderApp();
     }
   }
 
-  async function runRefineNote() {
+  async function runRefineNote(overrideInstruction = "") {
     if (state.running) return;
-    const instruction = state.refineInput.trim();
+    const instruction = (typeof overrideInstruction === "string" && overrideInstruction.trim())
+      ? overrideInstruction.trim()
+      : state.refineInput.trim();
     if (!instruction) {
       showToast("请写下你想微调的地方，例如：P3 更口语一点");
       return;
@@ -561,25 +744,38 @@
     const liveMarkdown = serializeLiveNoteToMarkdown();
     if (!liveMarkdown) return;
     state.running = true;
-    state.runningMessage = "正在按你的指令微调这版笔记并复核 18 条合规红线，约需 25–40 秒…";
+    state.runningMessage = "正在按你的指令局部微调…";
+    state.streamingText = "";
     renderMainCanvas();
     try {
-      const res = await apiFetch("/api/run/refine", {
-        method: "POST",
-        body: {
+      const res = await consumeWorkflowStream(
+        "refine",
+        {
           current_draft: liveMarkdown,
           instruction,
           column: state.selectedColumn,
           content_type: state.contentType || "刊物图文",
           source_context: state.material || "",
         },
-      });
+        {
+          onStatus: (msg) => {
+            state.runningMessage = msg;
+            updateLiveStreamBox();
+          },
+          onDelta: (chunk) => {
+            const firstChunk = !state.streamingText;
+            state.streamingText += chunk;
+            if (firstChunk) renderMainCanvas();
+            else updateLiveStreamBox();
+          },
+        }
+      );
       state.draftResult = res;
       state.note = initEditableNote(res.note);
       if (state.note && state.activeCardIdx >= state.note.cards.length) {
         state.activeCardIdx = 0;
       }
-      state.showLintPop = res.final_verdict === "RED";
+      state.seatbeltRedFindings = extractRedFindings(res.lint);
       state.refineInput = "";
       pushHistory("refine", `微调成稿 · ${state.selectedColumn || "成稿"}`, res, {
         column: state.selectedColumn,
@@ -591,6 +787,7 @@
     } finally {
       state.running = false;
       state.runningMessage = "";
+      state.streamingText = "";
       renderApp();
     }
   }
@@ -602,12 +799,21 @@
       return;
     }
     state.running = true;
-    state.runningMessage = "正在逐句体检 18 条品牌与合规红线并生成可直接替换的改法，约需 30–45 秒…";
+    state.runningMessage = "正在逐句体检并准备干净终稿…";
+    state.streamingText = "";
     renderMainCanvas();
     try {
-      const res = await apiFetch("/api/run/qc", {
-        method: "POST",
-        body: state.qcForm,
+      const res = await consumeWorkflowStream("qc", state.qcForm, {
+        onStatus: (msg) => {
+          state.runningMessage = msg;
+          updateLiveStreamBox();
+        },
+        onDelta: (chunk) => {
+          const firstChunk = !state.streamingText;
+          state.streamingText += chunk;
+          if (firstChunk) renderMainCanvas();
+          else updateLiveStreamBox();
+        },
       });
       state.qcResult = res;
       pushHistory("qc", "送审体检", res);
@@ -617,6 +823,7 @@
     } finally {
       state.running = false;
       state.runningMessage = "";
+      state.streamingText = "";
       renderApp();
     }
   }
@@ -628,12 +835,21 @@
       return;
     }
     state.running = true;
-    state.runningMessage = "正在围绕受访角色准备 5 个反说明书问题与微信约采模板，约需 25–40 秒…";
+    state.runningMessage = "正在为你准备约采问题与微信模板…";
+    state.streamingText = "";
     renderMainCanvas();
     try {
-      const res = await apiFetch("/api/run/interview", {
-        method: "POST",
-        body: state.interviewForm,
+      const res = await consumeWorkflowStream("interview", state.interviewForm, {
+        onStatus: (msg) => {
+          state.runningMessage = msg;
+          updateLiveStreamBox();
+        },
+        onDelta: (chunk) => {
+          const firstChunk = !state.streamingText;
+          state.streamingText += chunk;
+          if (firstChunk) renderMainCanvas();
+          else updateLiveStreamBox();
+        },
       });
       state.interviewResult = res;
       pushHistory("interview", `约采 · ${state.interviewForm.interviewee_role}`, res);
@@ -643,6 +859,7 @@
     } finally {
       state.running = false;
       state.runningMessage = "";
+      state.streamingText = "";
       renderApp();
     }
   }
@@ -1082,7 +1299,7 @@
           </div>
         </div>
 
-        ${state.running ? `<div class="progress-card"><span class="progress-dot"></span><span>${esc(state.runningMessage)}</span></div>` : ""}
+        ${renderLiveStreamBlock()}
 
         ${quickSeeds.length ? `
           <div class="quick-chips-wrap">
@@ -1229,7 +1446,7 @@
           <button type="button" id="btn-back-step1" class="btn-link">← 修改素材</button>
         </div>
 
-        ${state.running ? `<div class="progress-card"><span class="progress-dot"></span><span>${esc(state.runningMessage)}</span></div>` : ""}
+        ${renderLiveStreamBlock()}
 
         ${angles.length ? `
           <div class="angles-grid">
@@ -1303,47 +1520,7 @@
     }
   }
 
-  // ---------------- Step 3: 小红书双面镜画布 ----------------
-  function renderComplianceCapsule(lint, verdict) {
-    const v = verdict || (lint && lint.verdict) || "GREEN";
-    const map = {
-      GREEN: { cls: "pill-green", text: "🟢 合规绿灯（点击看明细）" },
-      YELLOW: { cls: "pill-yellow", text: `🟡 有 ${(lint && lint.summary && lint.summary.yellow_count) || 1} 项提醒（点击查看）` },
-      RED: { cls: "pill-red", text: `🔴 有 ${(lint && lint.summary && lint.summary.red_count) || 1} 项必改（点击查看）` },
-    };
-    const info = map[v] || map.GREEN;
-    return `<button type="button" id="toggle-lint-pill" class="compliance-capsule ${info.cls}">${info.text}</button>`;
-  }
-
-  function renderLintPopover(lint, verdict, rewriteAttempted) {
-    if (!state.showLintPop) return "";
-    const v = verdict || (lint && lint.verdict) || "GREEN";
-    const findings = (lint && lint.findings) || [];
-    const rewriteMsg = rewriteAttempted ? "（系统已自动完成一轮合规重写）" : "";
-    return `
-      <div class="lint-popover v-${esc(v)} anim-in">
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
-          <strong>
-            ${v === "GREEN"
-              ? `✓ 已通过全部 18 条品牌与合规红线${rewriteMsg}`
-              : `检出 ${findings.length} 处需要关注的表达${rewriteMsg}`}
-          </strong>
-          <button type="button" id="close-lint-pop" class="btn-link" style="color:inherit;text-decoration:underline;">收起</button>
-        </div>
-        ${findings.length ? `
-          <div class="lint-pop-list">
-            ${findings.map((f) => `
-              <div class="lint-pop-item sev-${esc(f.severity)}">
-                <div><strong>${f.severity === "RED" ? "【必改】" : "【提醒】"}</strong> 命中 <code>${esc(f.matched)}</code> — ${esc(f.message)}</div>
-                <div style="margin-top:3px;color:var(--teal-muted);">→ ${esc(f.fix_hint)}</div>
-              </div>
-            `).join("")}
-          </div>
-        ` : ""}
-      </div>
-    `;
-  }
-
+  // ---------------- Step 3: 小红书双面镜画布（隐形安全带：无红线即零合规噪音） ----------------
   function renderStep3(mainEl) {
     const res = state.draftResult;
     if (!res) {
@@ -1369,11 +1546,10 @@
             <span class="crumb-active">3 笔记成稿（可手改）</span>
             ${state.selectedColumn ? `<span class="pill pill-teal" style="margin-left:4px;">${esc(state.selectedColumn)}</span>` : ""}
           </div>
-          ${renderComplianceCapsule(res.lint, res.final_verdict)}
         </div>
 
-        ${renderLintPopover(res.lint, res.final_verdict, !!res.rewrite_attempted)}
-        ${state.running ? `<div class="progress-card"><span class="progress-dot"></span><span>${esc(state.runningMessage)}</span></div>` : ""}
+        <div id="seatbelt-slot"></div>
+        ${renderLiveStreamBlock()}
 
         ${hasCards ? `
           <div class="mirror-grid">
@@ -1468,7 +1644,7 @@
       </div>
     `;
 
-    // Breadcrumbs & compliance toggle
+    // Breadcrumbs & invisible seatbelt slot
     mainEl.querySelectorAll("[data-go-step]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const target = Number(btn.getAttribute("data-go-step"));
@@ -1481,17 +1657,7 @@
       });
     });
 
-    mainEl.querySelector("#toggle-lint-pill").addEventListener("click", () => {
-      state.showLintPop = !state.showLintPop;
-      renderMainCanvas();
-    });
-    const closePop = mainEl.querySelector("#close-lint-pop");
-    if (closePop) {
-      closePop.addEventListener("click", () => {
-        state.showLintPop = false;
-        renderMainCanvas();
-      });
-    }
+    renderSeatbeltSlot();
 
     if (hasCards) {
       const updateDensity = () => {
@@ -1510,10 +1676,12 @@
       hEl.addEventListener("input", () => {
         state.note.cards[state.activeCardIdx].headline = hEl.innerText;
         updateDensity();
+        scheduleSilentSeatbeltCheck();
       });
       bEl.addEventListener("input", () => {
         state.note.cards[state.activeCardIdx].body = bEl.innerText;
         updateDensity();
+        scheduleSilentSeatbeltCheck();
       });
 
       mainEl.querySelectorAll("[data-card-idx]").forEach((btn) => {
@@ -1535,6 +1703,7 @@
         state.note.caption = capEl.innerText;
         const cc = document.getElementById("caption-char-count");
         if (cc) cc.textContent = `${state.note.caption.length} 字`;
+        scheduleSilentSeatbeltCheck();
       });
 
       mainEl.querySelector("#btn-copy-cards").addEventListener("click", () => {
@@ -1561,10 +1730,10 @@
       });
     }
     const refBtn = mainEl.querySelector("#btn-run-refine");
-    if (refBtn) refBtn.addEventListener("click", runRefineNote);
+    if (refBtn) refBtn.addEventListener("click", () => runRefineNote());
   }
 
-  // ---------------- Review (QC) Mode ----------------
+  // ---------------- Review (QC) Mode (Optional On-Demand Tool) ----------------
   function renderReviewMode(mainEl) {
     const ctypes = [...(state.tenant.content_types || ["刊物图文", "活动首发直击", "快剪脚本+配文", "报告解读"]), "KOL 脚本"];
     const gates = state.tenant.review_gates || ["方向送审", "达人分发", "成品送审", "改稿复核"];
@@ -1575,9 +1744,9 @@
     mainEl.innerHTML = `
       <div class="canvas-narrow anim-in">
         <div style="margin-bottom:18px;">
-          <div style="font-size:12px;font-weight:600;color:var(--ink-muted);letter-spacing:0.04em;">发给客户前 30 秒体检</div>
-          <h2 class="step-heading" style="margin-top:3px;">粘贴成稿，立刻查 18 条红线与品牌语感</h2>
-          <p class="step-sub">支持内稿、外包稿、KOL 脚本或活动首发稿；纯审文字、事实与合规，不对设计指手画脚。</p>
+          <div style="font-size:12px;font-weight:600;color:var(--ink-muted);letter-spacing:0.04em;">按需把关 · 现成稿件体检</div>
+          <h2 class="step-heading" style="margin-top:3px;">粘贴成稿，快速核对红线与品牌语感</h2>
+          <p class="step-sub">需要把关外包稿、KOL 稿或终稿时按需使用；纯审文字、事实与合规，不对设计指手画脚。</p>
         </div>
 
         <div class="surface-card">
@@ -1611,7 +1780,7 @@
           </div>
         </div>
 
-        ${state.running ? `<div class="progress-card"><span class="progress-dot"></span><span>${esc(state.runningMessage)}</span></div>` : ""}
+        ${renderLiveStreamBlock()}
 
         ${res ? renderQcResult(res) : ""}
       </div>
@@ -1672,9 +1841,9 @@
         ${findings.length ? `
           <div class="surface-card" style="margin-bottom:16px;padding:16px 18px;">
             <div style="font-size:12.5px;font-weight:700;color:var(--ink);margin-bottom:10px;">确定性红线命清单</div>
-            <div class="lint-pop-list" style="margin-top:0;">
+            <div class="qc-findings-list">
               ${findings.map((f) => `
-                <div class="lint-pop-item sev-${esc(f.severity)}" style="background:#FAFAFA;">
+                <div class="qc-finding-item sev-${esc(f.severity)}">
                   <div><strong>${f.severity === "RED" ? "【必改】" : "【提醒】"}</strong> 命中 <code>${esc(f.matched)}</code> — ${esc(f.message)}</div>
                   <div style="margin-top:3px;color:var(--teal-muted);">→ ${esc(f.fix_hint)}</div>
                 </div>
@@ -1742,7 +1911,7 @@
           </div>
         </div>
 
-        ${state.running ? `<div class="progress-card"><span class="progress-dot"></span><span>${esc(state.runningMessage)}</span></div>` : ""}
+        ${renderLiveStreamBlock()}
 
         ${res ? `
           <div class="surface-card anim-in" style="margin-top:18px;">

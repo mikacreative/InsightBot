@@ -12,11 +12,13 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Callable, Literal
+import queue
+import threading
+from typing import Any, Callable, Iterator, Literal
 from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException, Request, Response, status
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from insightbot.adaptive_brief._llm import LLMError
@@ -90,6 +92,9 @@ class WorkflowRunRequest(BaseModel):
     content_type: str = Field(default="刊物图文", max_length=64)
     pages: int = Field(default=6, ge=4, le=10)
     pillar: str = Field(default="", max_length=64)
+    # /refine
+    current_draft: str = Field(default="", max_length=50000)
+    instruction: str = Field(default="", max_length=2000)
     # /qc
     draft_text: str = Field(default="", max_length=50000)
     review_gate: str = Field(default="成品送审", max_length=64)
@@ -97,6 +102,10 @@ class WorkflowRunRequest(BaseModel):
     # /interview
     interviewee_role: str = Field(default="精算师", max_length=64)
     topic: str = Field(default="", max_length=10000)
+
+
+def _sse_frame(event: str, payload: dict[str, Any]) -> str:
+    return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
 def _client_ip(request: Request) -> str:
@@ -556,6 +565,134 @@ def create_app(
             note=f"elapsed={res.elapsed_s}s rewrite={res.rewrite_attempted}",
         )
         return res.to_dict()
+
+    @app.post("/studio/{tenant_id}/api/stream/{workflow}")
+    def stream_workflow(
+        tenant_id: str,
+        workflow: str,
+        body: WorkflowRunRequest,
+        request: Request,
+    ) -> StreamingResponse:
+        _require_csrf(request)
+        user, tenant = _require_tenant_access(request, tenant_id)
+        wf = workflow.strip().lower()
+        if wf not in ("angle", "draft", "refine", "qc", "interview"):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Unknown workflow: {workflow}")
+
+        ip = _client_ip(request)
+        events_q: queue.Queue[tuple[str, dict[str, Any]] | None] = queue.Queue()
+
+        def emit_status(msg: str) -> None:
+            events_q.put(("status", {"message": msg}))
+
+        def emit_delta(chunk: str) -> None:
+            events_q.put(("delta", {"text": chunk}))
+
+        def worker() -> None:
+            status_labels = {
+                "angle": "正在为你拆解切口…",
+                "draft": "正在为你撰写纯文字笔记…",
+                "refine": "正在按你的指令局部微调…",
+                "qc": "正在逐句体检并准备干净终稿…",
+                "interview": "正在为你准备约采问题与微信模板…",
+            }
+            emit_status(status_labels.get(wf, "正在生成…"))
+            try:
+                if wf == "angle":
+                    res = engine.run_angle(
+                        tenant,
+                        source_text=body.source_text,
+                        target_pillar=body.target_pillar,
+                        target_column=body.target_column,
+                        on_delta=emit_delta,
+                    )
+                elif wf == "draft":
+                    res = engine.run_draft(
+                        tenant,
+                        brief_text=body.brief_text,
+                        column=body.column,
+                        content_type=body.content_type,
+                        pages=body.pages,
+                        pillar=body.pillar,
+                        on_delta=emit_delta,
+                        on_status=emit_status,
+                    )
+                elif wf == "refine":
+                    res = engine.run_refine_draft(
+                        tenant,
+                        current_draft=body.current_draft,
+                        instruction=body.instruction,
+                        column=body.column,
+                        content_type=body.content_type,
+                        source_context=body.source_context,
+                        on_delta=emit_delta,
+                        on_status=emit_status,
+                    )
+                elif wf == "qc":
+                    res = engine.run_qc(
+                        tenant,
+                        draft_text=body.draft_text,
+                        review_gate=body.review_gate,
+                        content_type=body.content_type,
+                        source_context=body.source_context,
+                        on_delta=emit_delta,
+                    )
+                else:
+                    res = engine.run_interview(
+                        tenant,
+                        interviewee_role=body.interviewee_role,
+                        topic=body.topic,
+                        target_column=body.target_column,
+                        on_delta=emit_delta,
+                    )
+                aud.record(
+                    actor=user.username,
+                    role=user.role,
+                    tenant_id=tenant.tenant_id,
+                    action=f"workflow_{wf}",
+                    target=res.final_verdict,
+                    ok=True,
+                    ip=ip,
+                    note=f"stream=1 elapsed={res.elapsed_s}s rewrite={res.rewrite_attempted}",
+                )
+                events_q.put(("done", res.to_dict()))
+            except ValueError as exc:
+                events_q.put(("error", {"detail": str(exc)}))
+            except LLMError as exc:
+                aud.record(
+                    actor=user.username,
+                    role=user.role,
+                    tenant_id=tenant.tenant_id,
+                    action=f"workflow_{wf}",
+                    ok=False,
+                    ip=ip,
+                    note=f"stream=1 err={str(exc)[:160]}",
+                )
+                events_q.put(("error", {"detail": f"模型调用失败：{exc}"}))
+            except Exception as exc:
+                events_q.put(("error", {"detail": f"生成异常：{exc}"}))
+            finally:
+                events_q.put(None)
+
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+
+        def event_gen() -> Iterator[str]:
+            while True:
+                item = events_q.get()
+                if item is None:
+                    break
+                ev, data = item
+                yield _sse_frame(ev, data)
+
+        return StreamingResponse(
+            event_gen(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            },
+        )
 
     @app.post("/studio/{tenant_id}/api/run/{workflow}")
     def run_workflow(
