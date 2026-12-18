@@ -226,8 +226,33 @@ _ANGLE_HEADING_RE = re.compile(
 _ANGLE_STOP_RE = re.compile(r"(?m)^#{1,3}\s*(?:\d+[\.\、]\s*)?(?:历史撞题|防撞题|撞题核查)")
 
 
+_ANGLE_FIELD_BOUNDARY = r"(?=\n\s*(?:[-*•]\s*)?\*\*[^*\n]{2,20}\*\*\s*[：:]|\n#{1,4}\s+|\Z)"
+
+
+def _extract_angle_field(block: str, labels: str) -> str:
+    """Extract a single-line or multi-line field value under any of ``labels`` inside an angle block."""
+    pat = re.compile(
+        rf"(?m)^\s*(?:[-*•]\s*)?\*{{0,2}}(?:{labels})\*{{0,2}}\s*[：:]\s*(.*?){_ANGLE_FIELD_BOUNDARY}",
+        flags=re.S,
+    )
+    m = pat.search(block)
+    if not m:
+        return ""
+    raw = m.group(1).strip()
+    if not raw:
+        return ""
+    # Clean bold wrappers and normalize multi-line bullet continuations
+    lines = []
+    for ln in raw.splitlines():
+        cleaned = re.sub(r"^\s*[-*•]\s*", "", ln).strip()
+        cleaned = re.sub(r"^\*\*|\*\*$", "", cleaned).strip()
+        if cleaned:
+            lines.append(cleaned)
+    return "\n".join(lines).strip()
+
+
 def _parse_angles(markdown: str, valid_columns: tuple[str, ...] | list[str] = ()) -> list[dict[str, Any]]:
-    """Deterministically parse individual angles from /angle Markdown output."""
+    """Deterministically parse individual angles (single-line or multi-line fields) from /angle Markdown."""
     text = (markdown or "").strip()
     if not text:
         return []
@@ -247,7 +272,7 @@ def _parse_angles(markdown: str, valid_columns: tuple[str, ...] | list[str] = ()
         block = block.strip()
         title = re.sub(r"^\*\*|\*\*$", "", m.group(2).strip()).strip()
         chosen_col = ""
-        col_line_m = re.search(r"(?:所属栏目|推荐栏目|栏目)\s*[：:]\s*([^\n]+)", block)
+        col_line_m = re.search(r"(?:所属栏目|推荐栏目|栏目)\s*\*{0,2}\s*[：:]\s*([^\n]+)", block)
         if col_line_m:
             line_val = col_line_m.group(1)
             for c in cols:
@@ -259,21 +284,59 @@ def _parse_angles(markdown: str, valid_columns: tuple[str, ...] | list[str] = ()
                 if c in block:
                     chosen_col = c
                     break
-        hook_m = re.search(
-            r"(?:高净值真实心理卡点|心理卡点|切入点|受众痛点)\s*\**\s*[：:]\s*([^\n]+)",
+
+        explanation = _extract_angle_field(
             block,
+            r"切角说明|切角解释|核心思路|内容说明|35[–\-]55\s*岁高净值真实心理卡点|高净值真实心理卡点|心理卡点|切入点|受众痛点",
         )
-        outline_m = re.search(
-            r"(?:6\s*页内容推进骨架|内容推进骨架|推进骨架)\s*\**\s*[：:]\s*([^\n]+)",
+        reason = _extract_angle_field(
             block,
+            r"推荐理由|为什么推荐|差异化价值|「?去永明化检验」?(?:通过理由)?",
         )
+        outline_raw = _extract_angle_field(
+            block,
+            r"内容推进骨架|6\s*页内容推进骨架|6\s*页图卡骨架|推进骨架|逐页骨架",
+        )
+        outline = " → ".join(ln for ln in outline_raw.splitlines() if ln) if "\n" in outline_raw else outline_raw
+
+        titles_raw = _extract_angle_field(block, r"备选标题|3\s*个备选标题|参考标题")
+        sample_titles: list[str] = []
+        if titles_raw:
+            parts = re.split(r"\n|\s+/\s+|｜|\|", titles_raw)
+            for part in parts:
+                t = re.sub(r"^\s*(?:\d+[\.\、\)]|[-*•])\s*", "", part).strip()
+                t = re.sub(r"^【推荐】\s*|\s*【推荐】$", "", t).strip()
+                t = t.strip("「」\"' ")
+                if t:
+                    sample_titles.append(t)
+
+        # Fallback: if no explicit explanation label matched, extract first readable non-metadata lines
+        if not explanation:
+            fallback_lines: list[str] = []
+            for ln in block.splitlines()[1:]:
+                s = ln.strip()
+                if not s or s.startswith("#"):
+                    continue
+                if re.match(r"^(?:[-*•]\s*)?\*{0,2}(?:所属栏目|推荐栏目|栏目|合规提醒|合规与口径)\*{0,2}\s*[：:]", s):
+                    continue
+                s = re.sub(r"^\s*[-*•]\s*", "", s)
+                s = re.sub(r"\*\*([^*]+)\*\*", r"\1", s).strip()
+                if s:
+                    fallback_lines.append(s)
+                if len(fallback_lines) >= 2:
+                    break
+            explanation = " ".join(fallback_lines).strip()
+
         parsed.append(
             {
                 "index": int(m.group(1)),
                 "title": title,
                 "column": chosen_col,
-                "hook": re.sub(r"^\*\*|\*\*$", "", hook_m.group(1).strip()).strip() if hook_m else "",
-                "outline": re.sub(r"^\*\*|\*\*$", "", outline_m.group(1).strip()).strip() if outline_m else "",
+                "explanation": explanation,
+                "reason": reason,
+                "sample_titles": sample_titles[:5],
+                "outline": outline,
+                "hook": explanation,
                 "body": block,
             }
         )
@@ -448,14 +511,14 @@ class WorkflowEngine:
 
 ### 必选输出结构（Markdown）
 1. **核心硬料提炼**：1–2 句提炼底层事实或反常识机制，并标注出处（素材未给出的数字严禁编造，标 `[待核]`）。
-2. **1–4 个有本质差异的小红书切口方案**（按推荐度排序：**按素材厚度给出 1–4 个有本质差异的切口，薄料给 1–2 个扎实切口，厚料最多 4 个，绝不为凑数注水**）。每个切口**必须**严格使用如下标题格式以便系统拆分单选：
-   `### 切口 1：<简明切口名称>`（后续依次 `### 切口 2：...`），并在其下包含：
+2. **1–4 个有本质差异的小红书切口方案**（按推荐度排序：**按素材厚度给出 1–4 个有本质差异的切口，薄料给 1–2 个扎实切口，厚料最多 4 个，绝不为凑数注水**）。每个切口**必须**严格使用如下标题与字段顺序（每项尽量单行紧凑，让编辑 5 秒读懂）：
+   `### 切口 1：<简明切口名称>`（后续依次 `### 切口 2：...`）
    - **所属栏目**：严格 5 选 1（`{' | '.join(tenant.columns)}`）
-   - **3 个备选标题**：每条严格 **≤20 汉字**
-   - **35–55 岁高净值真实心理卡点**：1–2 句（禁大众中产焦虑腔）
-   - **「去永明化检验」通过理由**：明确写出 `Claim + Hard Proof`
-   - **6 页内容推进骨架**：P1 破题主句 + P2–P5 每页 1 句信息推进逻辑 + P6 收口留问（若信息量适合 4–8 页可自然收口；纯文字信息流，严禁写视觉构想、配色或版式建议）
-   - **合规与口径红线提示**：1–2 条该切口必守底线（如分红非保证 / 不含内地 / 不推产品 / 严禁点名同业）
+   - **切角说明**：2 句话大白话讲清这篇笔记具体讲什么、从什么真实场景或反常识切入，让编辑 5 秒看懂
+   - **推荐理由**：1–2 句话说明为何推荐写这个切角：打中 35–55 岁高净值什么真痛点 + 为何只有永明讲得稳（差异化 / Claim + Hard Proof 可信度）
+   - **备选标题**：2–3 个均 ≤20 汉字的备选标题，用 ` / ` 分隔
+   - **内容推进骨架**：用一行 `P1 ... → P2 ... → ... → P6 ...` 概括逐页推进逻辑（纯文字信息流，严禁写视觉构想、配色或版式建议）
+   - **合规提醒**：1 句该切口必守的红线提示（如分红非保证 / 不含内地 / 不推产品 / 严禁点名同业）
 3. **历史撞题核查**：使用 `## 历史撞题核查` 标题，对照知识库中的《历史已发小红书笔记摘要》，列出最相近的 0–2 篇历史已发帖标题与日期，并说明本次切口如何形成差异化。"""
 
         md, meta = self._llm(

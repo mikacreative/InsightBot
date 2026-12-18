@@ -664,7 +664,9 @@ class TestWorkflows:
         assert "去永明化检验" in captured[0][0]
         assert "内行检验" in captured[0][0]
         assert "高净值家庭传承规划的三道认知盲区" in captured[0][0]
-        assert "6 页内容推进骨架" in captured[0][1]
+        assert "切角说明" in captured[0][1]
+        assert "推荐理由" in captured[0][1]
+        assert "内容推进骨架" in captured[0][1]
         assert "6 页图卡骨架" not in captured[0][1]
 
     def test_pure_copy_prompts_zero_visual_hex_or_layout_jargon(self, studio_env: dict[str, Any]) -> None:
@@ -1016,14 +1018,32 @@ def test_email_username_auth_delete_user_and_mine_matching(studio_env: dict[str,
 
 def test_parse_angles_extract_revised_draft_and_refine_workflow(studio_env: dict[str, Any]) -> None:
     sunlife: TenantConfig = studio_env["sunlife"]
+    # Test BOTH single-line and multi-line angle field formats
     sample_angles_md = (
         "### 核心硬料提炼\n长期分红披露更透明。\n\n"
         "### 切口 1：先分清保证与非保证两张账\n"
         "- **所属栏目**：家业有明方\n"
-        "- **3 个备选标题**：看分红先看这三行\n\n"
+        "- **切角说明**：这篇笔记拆解高净值家庭看香港保单时的直觉误区，用家庭现金流两张账讲清长期结构。\n"
+        "- **推荐理由**：直击 35–55 岁最怕看不懂分红结构的真痛点，依托永明逾 130 年扎根香港的长期视角最有说服力。\n"
+        "- **备选标题**：看分红先看这三行 / 保证与非保证差在哪 / 读懂分红实现率的第一步\n"
+        "- **内容推进骨架**：P1 抛反常识真问题 → P2 拆两张账 → P3 看实现率口径 → P4 家庭配置自查 → P5 长期稳健常识 → P6 克制收口\n"
+        "- **合规提醒**：必须写明分红属非保证利益。\n\n"
         "### 切口 2：为什么 50 岁前就要谈家庭资产边界\n"
         "- **所属栏目**：思考有明见\n"
-        "- **3 个备选标题**：谈传承最怕开口太晚\n\n"
+        "- **切角说明**：\n"
+        "  从父母资助子女买房却不好意思签书面协议切入，\n"
+        "  把“谈规则”还原成保护家庭关系的温和方式。\n"
+        "- **推荐理由**：\n"
+        "  打中企业主家庭的跨代沟通焦虑，避开狗血叙事，体现家庭财富刊物的克制内行口吻。\n"
+        "- **备选标题**：\n"
+        "  - 谈传承最怕开口太晚\n"
+        "  - 写进规则的才是真默契\n"
+        "- **内容推进骨架**：\n"
+        "  - P1 默契为什么经不起变故\n"
+        "  - P2 三个常见模糊区\n"
+        "  - P3 书面约定的温和开启法\n"
+        "  - P4 百年机构看到的共通习惯\n"
+        "  - P5 收口留问\n\n"
         "## 历史撞题核查\n- 2026-12-01 | 读懂香港保单分红实现率的底层逻辑"
     )
     angles = _parse_angles(sample_angles_md, sunlife.columns)
@@ -1031,8 +1051,25 @@ def test_parse_angles_extract_revised_draft_and_refine_workflow(studio_env: dict
     assert angles[0]["index"] == 1
     assert angles[0]["title"] == "先分清保证与非保证两张账"
     assert angles[0]["column"] == "家业有明方"
-    assert "历史撞题核查" not in angles[1]["body"]
+    assert "两张账" in angles[0]["explanation"]
+    assert angles[0]["hook"] == angles[0]["explanation"]
+    assert "35–55 岁" in angles[0]["reason"]
+    assert len(angles[0]["sample_titles"]) == 3
+    assert "P1 抛反常识真问题" in angles[0]["outline"]
+
     assert angles[1]["column"] == "思考有明见"
+    assert "父母资助子女买房" in angles[1]["explanation"]
+    assert "跨代沟通焦虑" in angles[1]["reason"]
+    assert angles[1]["sample_titles"] == ["谈传承最怕开口太晚", "写进规则的才是真默契"]
+    assert "P1 默契为什么经不起变故 → P2 三个常见模糊区" in angles[1]["outline"]
+    assert "历史撞题核查" not in angles[1]["body"]
+
+    # Fallback: angle without standard field labels still gets non-empty explanation
+    loose_md = "### 切口 1：把退休现金流拆成两桶水\n- **所属栏目**：家业有明方\n很多高收入家庭攒了一辈子钱，真到 55 岁却不敢花。"
+    loose_angles = _parse_angles(loose_md, sunlife.columns)
+    assert len(loose_angles) == 1
+    assert "不敢花" in loose_angles[0]["explanation"]
+
     assert _parse_angles("普通文本没有标准切口标题", sunlife.columns) == []
 
     sample_qc_md = (
@@ -1243,6 +1280,10 @@ def test_direction_b_mirror_ui_static_contract() -> None:
         "写一篇新笔记",
         "帮我审现成稿",
         "灵感库",
+        "切角说明",
+        "推荐理由",
+        "推荐首选",
+        "查看备选标题与完整说明",
         "专家约采提纲",
         "下载外发脱敏包 (.zip)",
         "最近生成记录",

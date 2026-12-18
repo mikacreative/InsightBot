@@ -1110,27 +1110,60 @@
 
         ${angles.length ? `
           <div class="angles-grid">
-            ${angles.map((a, idx) => `
-              <div class="angle-card">
-                <div>
-                  <div class="angle-card-top">
-                    ${a.column ? `<span class="pill pill-teal">${esc(a.column)}</span>` : "<span></span>"}
-                    <span style="font-size:12px;color:var(--ink-muted);">角度 ${esc(a.index || idx + 1)}</span>
-                  </div>
-                  <h3 class="angle-card-title">${esc(a.title)}</h3>
-                  ${a.hook ? `<p class="angle-card-hook">${esc(a.hook)}</p>` : ""}
-                  ${a.outline ? `
-                    <div class="angle-card-outline">
-                      <div style="font-weight:600;color:var(--ink-secondary);margin-bottom:3px;">内容推进骨架</div>
-                      ${esc(a.outline)}
+            ${angles.map((a, idx) => {
+              const explainText = a.explanation || a.hook || "";
+              const reasonText = a.reason || "";
+              const titlesList = Array.isArray(a.sample_titles) ? a.sample_titles : [];
+              const isFirst = idx === 0;
+              return `
+                <div class="angle-card">
+                  <div>
+                    <div class="angle-card-top">
+                      ${a.column ? `<span class="pill pill-teal">${esc(a.column)}</span>` : "<span></span>"}
+                      <span class="pill ${isFirst ? "pill-gold" : "pill-muted"}">${isFirst ? "★ 推荐首选" : `角度 ${esc(a.index || idx + 1)}`}</span>
                     </div>
-                  ` : ""}
+                    <h3 class="angle-card-title">${esc(a.title)}</h3>
+                    ${explainText ? `
+                      <div class="angle-card-explain">
+                        <div class="angle-field-label">切角说明</div>
+                        <div>${esc(explainText)}</div>
+                      </div>
+                    ` : ""}
+                    ${reasonText ? `
+                      <div class="angle-card-reason">
+                        <div class="angle-field-label" style="color:var(--gold-ink);">推荐理由</div>
+                        <div>${esc(reasonText)}</div>
+                      </div>
+                    ` : ""}
+                    ${a.outline ? `
+                      <div class="angle-card-outline">
+                        <div class="angle-field-label" style="color:var(--ink-secondary);">内容推进骨架</div>
+                        <div>${esc(a.outline)}</div>
+                      </div>
+                    ` : ""}
+                    ${(titlesList.length || a.body) ? `
+                      <details class="angle-more-details">
+                        <summary>查看备选标题与完整说明</summary>
+                        <div class="angle-more-body">
+                          ${titlesList.length ? `
+                            <div style="margin-bottom:8px;">
+                              <strong style="color:var(--ink);">备选标题：</strong>
+                              <ul style="margin:4px 0 0;padding-left:16px;">
+                                ${titlesList.map((t) => `<li>${esc(t)}</li>`).join("")}
+                              </ul>
+                            </div>
+                          ` : ""}
+                          ${a.body ? `<div class="markdown-body" style="font-size:12px;">${renderMarkdown(a.body)}</div>` : ""}
+                        </div>
+                      </details>
+                    ` : ""}
+                  </div>
+                  <button type="button" class="btn btn-primary" style="width:100%;" data-choose-angle="${idx}" ${state.running ? "disabled" : ""}>
+                    用这个切口写笔记 →
+                  </button>
                 </div>
-                <button type="button" class="btn btn-primary" style="width:100%;" data-choose-angle="${idx}" ${state.running ? "disabled" : ""}>
-                  用这个切口写笔记 →
-                </button>
-              </div>
-            `).join("")}
+              `;
+            }).join("")}
           </div>
         ` : `
           <div class="surface-card">
