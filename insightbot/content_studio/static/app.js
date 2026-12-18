@@ -61,6 +61,8 @@
     contentType: "刊物图文",
     selectedColumn: (BOOT.tenant && BOOT.tenant.columns && BOOT.tenant.columns[0]) || "",
     directDraftOpen: false,
+    seedQuickOffset: 0,
+    deepQuickOffset: 0,
     running: false,
     runningMessage: "",
 
@@ -431,6 +433,7 @@
         counts: data.counts || { podcasts: 0, books: 0, total_slices: 0 },
       };
       renderDrawer();
+      if (state.mode === "write" && state.step === 1) renderMainCanvas();
     } catch (err) {
       showToast(err.message);
     }
@@ -985,16 +988,80 @@
     });
   }
 
+  // ---------------- Step 1 Helpers: Balanced 6+6 Recommendation Pools ----------------
+  function getOrderedQuickSeeds() {
+    const unclaimed = [];
+    const claimed = [];
+    state.seeds.forEach((s) => {
+      if (s.claim && s.claim.status === "claimed") claimed.push(s);
+      else unclaimed.push(s);
+    });
+    return unclaimed.concat(claimed);
+  }
+
+  function getInterleavedDeepSlices() {
+    const podcasts = [];
+    const books = [];
+    state.deepSources.forEach((src) => {
+      const slices = Array.isArray(src.slices) ? src.slices : [];
+      if (!slices.length) return;
+      const item = { src, slices };
+      if (src.kind === "podcast") podcasts.push(item);
+      else books.push(item);
+    });
+
+    const flattenRoundRobin = (group) => {
+      const out = [];
+      let round = 0;
+      while (true) {
+        let added = false;
+        for (const entry of group) {
+          if (round < entry.slices.length) {
+            out.push({ src: entry.src, slice: entry.slices[round], sliceIdx: round });
+            added = true;
+          }
+        }
+        if (!added) break;
+        round += 1;
+      }
+      return out;
+    };
+
+    const podList = flattenRoundRobin(podcasts);
+    const bookList = flattenRoundRobin(books);
+    const interleaved = [];
+    const maxLen = Math.max(podList.length, bookList.length);
+    for (let i = 0; i < maxLen; i++) {
+      if (i < podList.length) interleaved.push(podList[i]);
+      if (i < bookList.length) interleaved.push(bookList[i]);
+    }
+    return interleaved;
+  }
+
+  function sliceWindow(list, offset, count) {
+    if (!list.length) return [];
+    if (list.length <= count) return list.slice();
+    const out = [];
+    const start = ((offset % list.length) + list.length) % list.length;
+    for (let i = 0; i < count; i++) {
+      out.push(list[(start + i) % list.length]);
+    }
+    return out;
+  }
+
   // ---------------- Step 1: 起题 ----------------
   function renderStep1(mainEl) {
     const ctypes = state.tenant.content_types || ["刊物图文", "活动首发直击", "快剪脚本+配文", "报告解读"];
     const cols = state.tenant.columns || [];
-    const quickSeeds = state.seeds
-      .filter((s) => !(s.claim && s.claim.status === "claimed"))
-      .slice(0, 3);
+
+    const orderedSeeds = getOrderedQuickSeeds();
+    const quickSeeds = sliceWindow(orderedSeeds, state.seedQuickOffset, 6);
+
+    const allDeepSlices = getInterleavedDeepSlices();
+    const quickDeepSlices = sliceWindow(allDeepSlices, state.deepQuickOffset, 6);
 
     mainEl.innerHTML = `
-      <div class="canvas-narrow anim-in">
+      <div class="canvas-narrow anim-in" style="max-width:780px;">
         <div style="margin-bottom:18px;">
           <h2 class="step-heading">第 1 步 · 放一段料，或从灵感库挑一题</h2>
           <p class="step-sub">支持简报选题、播客全文切片、书摘，或直接写一句客户常问的真问题（纯聚焦文字内容，不做设计建议）</p>
@@ -1019,13 +1086,46 @@
 
         ${quickSeeds.length ? `
           <div class="quick-chips-wrap">
-            <div class="quick-chips-label">本周热门可写（点一下直接带入）：</div>
-            <div class="quick-chips">
+            <div class="quick-section-head">
+              <span class="quick-chips-label">本周热门可写（点一下直接带入）</span>
+              ${orderedSeeds.length > 6 ? `<button type="button" id="btn-rotate-seeds" class="btn-link">换一批</button>` : ""}
+            </div>
+            <div class="quick-cards-grid">
               ${quickSeeds.map((s) => `
-                <button type="button" class="quick-chip" data-qseed="${esc(s.seed_id)}">
-                  ${esc((s.content_seed && s.content_seed.xhs_angle_title) || s.headline)}
+                <button type="button" class="quick-mini-card" data-qseed="${esc(s.seed_id)}">
+                  <div class="quick-mini-meta">
+                    <span class="quick-mini-tag">${esc(s.xhs_column || "推荐选题")}</span>
+                    ${s.claim && s.claim.status === "claimed" ? `<span style="font-size:11px;color:#15803D;">已认领</span>` : ""}
+                  </div>
+                  <div class="quick-mini-text">${esc((s.content_seed && s.content_seed.xhs_angle_title) || s.headline)}</div>
                 </button>
               `).join("")}
+            </div>
+          </div>
+        ` : ""}
+
+        ${quickDeepSlices.length ? `
+          <div class="quick-chips-wrap">
+            <div class="quick-section-head">
+              <span class="quick-chips-label">播客与书单精选角度（点一下直接带入）</span>
+              ${allDeepSlices.length > 6 ? `<button type="button" id="btn-rotate-deep" class="btn-link">换一批</button>` : ""}
+            </div>
+            <div class="quick-cards-grid">
+              ${quickDeepSlices.map((item, idx) => {
+                const isPod = item.src.kind === "podcast";
+                const srcTag = isPod
+                  ? `🎙️ ${item.src.show_name || item.src.title || "播客"}`
+                  : `📖 ${item.src.title || "经典书单"}`;
+                const angleText = item.slice.xhs_angle_hint || item.slice.topic_title || "";
+                return `
+                  <button type="button" class="quick-mini-card" data-qdeep-idx="${idx}">
+                    <div class="quick-mini-meta">
+                      <span class="quick-mini-tag tag-deep">${esc(srcTag)}</span>
+                    </div>
+                    <div class="quick-mini-text">${esc(angleText)}</div>
+                  </button>
+                `;
+              }).join("")}
             </div>
           </div>
         ` : ""}
@@ -1060,6 +1160,22 @@
       state.contentType = e.target.value;
     });
     mainEl.querySelector("#btn-gen-angles").addEventListener("click", runStep1Angles);
+
+    const rotSeedsBtn = mainEl.querySelector("#btn-rotate-seeds");
+    if (rotSeedsBtn) {
+      rotSeedsBtn.addEventListener("click", () => {
+        state.seedQuickOffset = (state.seedQuickOffset + 6) % orderedSeeds.length;
+        renderMainCanvas();
+      });
+    }
+    const rotDeepBtn = mainEl.querySelector("#btn-rotate-deep");
+    if (rotDeepBtn) {
+      rotDeepBtn.addEventListener("click", () => {
+        state.deepQuickOffset = (state.deepQuickOffset + 6) % allDeepSlices.length;
+        renderMainCanvas();
+      });
+    }
+
     mainEl.querySelectorAll("[data-qseed]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const sid = btn.getAttribute("data-qseed");
@@ -1070,9 +1186,24 @@
           state.selectedColumn = seed.xhs_column;
         }
         renderMainCanvas();
-        showToast("已带入本周热门选题");
+        showToast(`已带入本周选题「${seed.headline}」`);
       });
     });
+
+    mainEl.querySelectorAll("[data-qdeep-idx]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const idx = Number(btn.getAttribute("data-qdeep-idx"));
+        const picked = quickDeepSlices[idx];
+        if (!picked) return;
+        state.material = formatSliceAsMaterial(picked.src, picked.slice);
+        if (picked.slice.xhs_column && (state.tenant.columns || []).includes(picked.slice.xhs_column)) {
+          state.selectedColumn = picked.slice.xhs_column;
+        }
+        renderMainCanvas();
+        showToast(`已带入深水角度「${picked.slice.topic_title || picked.src.title}」`);
+      });
+    });
+
     mainEl.querySelector("#btn-toggle-direct-draft").addEventListener("click", () => {
       state.directDraftOpen = !state.directDraftOpen;
       renderMainCanvas();
