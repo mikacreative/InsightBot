@@ -1061,7 +1061,7 @@
     const quickDeepSlices = sliceWindow(allDeepSlices, state.deepQuickOffset, 6);
 
     mainEl.innerHTML = `
-      <div class="canvas-narrow anim-in" style="max-width:780px;">
+      <div class="canvas-narrow anim-in">
         <div style="margin-bottom:18px;">
           <h2 class="step-heading">第 1 步 · 放一段料，或从灵感库挑一题</h2>
           <p class="step-sub">支持简报选题、播客全文切片、书摘，或直接写一句客户常问的真问题（纯聚焦文字内容，不做设计建议）</p>
@@ -1087,17 +1087,13 @@
         ${quickSeeds.length ? `
           <div class="quick-chips-wrap">
             <div class="quick-section-head">
-              <span class="quick-chips-label">本周热门可写（点一下直接带入）</span>
+              <span class="quick-chips-label">本周热门可写（点一下直接带入）：</span>
               ${orderedSeeds.length > 6 ? `<button type="button" id="btn-rotate-seeds" class="btn-link">换一批</button>` : ""}
             </div>
-            <div class="quick-cards-grid">
+            <div class="quick-chips">
               ${quickSeeds.map((s) => `
-                <button type="button" class="quick-mini-card" data-qseed="${esc(s.seed_id)}">
-                  <div class="quick-mini-meta">
-                    <span class="quick-mini-tag">${esc(s.xhs_column || "推荐选题")}</span>
-                    ${s.claim && s.claim.status === "claimed" ? `<span style="font-size:11px;color:#15803D;">已认领</span>` : ""}
-                  </div>
-                  <div class="quick-mini-text">${esc((s.content_seed && s.content_seed.xhs_angle_title) || s.headline)}</div>
+                <button type="button" class="quick-chip" data-qseed="${esc(s.seed_id)}" title="${esc(s.xhs_column ? `${s.xhs_column} · ${s.headline}` : s.headline)}">
+                  ${esc((s.content_seed && s.content_seed.xhs_angle_title) || s.headline)}
                 </button>
               `).join("")}
             </div>
@@ -1107,22 +1103,18 @@
         ${quickDeepSlices.length ? `
           <div class="quick-chips-wrap">
             <div class="quick-section-head">
-              <span class="quick-chips-label">播客与书单精选角度（点一下直接带入）</span>
+              <span class="quick-chips-label">播客与书单切片（点一下直接带入）：</span>
               ${allDeepSlices.length > 6 ? `<button type="button" id="btn-rotate-deep" class="btn-link">换一批</button>` : ""}
             </div>
-            <div class="quick-cards-grid">
+            <div class="quick-chips">
               ${quickDeepSlices.map((item, idx) => {
-                const isPod = item.src.kind === "podcast";
-                const srcTag = isPod
-                  ? `🎙️ ${item.src.show_name || item.src.title || "播客"}`
-                  : `📖 ${item.src.title || "经典书单"}`;
-                const angleText = item.slice.xhs_angle_hint || item.slice.topic_title || "";
+                const tooltip = item.src.kind === "podcast"
+                  ? `${item.src.show_name || item.src.title || "播客"} · ${item.slice.topic_title || ""}`
+                  : `《${item.src.title || "书单"}》 · ${item.slice.topic_title || ""}`;
+                const label = item.slice.xhs_angle_hint || item.slice.topic_title || "";
                 return `
-                  <button type="button" class="quick-mini-card" data-qdeep-idx="${idx}">
-                    <div class="quick-mini-meta">
-                      <span class="quick-mini-tag tag-deep">${esc(srcTag)}</span>
-                    </div>
-                    <div class="quick-mini-text">${esc(angleText)}</div>
+                  <button type="button" class="quick-chip" data-qdeep-idx="${idx}" title="${esc(tooltip)}">
+                    ${esc(label)}
                   </button>
                 `;
               }).join("")}

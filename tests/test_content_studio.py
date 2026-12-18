@@ -1271,8 +1271,8 @@ def test_direction_b_mirror_ui_static_contract() -> None:
     app_js = (Path(__file__).resolve().parent.parent / "insightbot" / "content_studio" / "static" / "app.js").read_text(
         encoding="utf-8"
     )
-    # Removed tech jargon, redundant controls, and card kickers must stay absent
-    for removed in ("即时红线预检", "原始 Markdown", "KB 已就绪", "filter-pillar", "f-draft-pages", "activeCard.kicker", "顶部眉标"):
+    # Removed tech jargon, redundant controls, heavy mini-cards, and card kickers must stay absent
+    for removed in ("即时红线预检", "原始 Markdown", "KB 已就绪", "filter-pillar", "f-draft-pages", "activeCard.kicker", "顶部眉标", "quick-mini-card", "quick-cards-grid"):
         assert removed not in app_js, f"Removed/forbidden UI element still present in app.js: {removed}"
     # Core Direction B Creator Split Canvas markers must be present
     for required in (
@@ -1292,7 +1292,8 @@ def test_direction_b_mirror_ui_static_contract() -> None:
         "本周可发选题",
         "播客与书单切片",
         "本周热门可写（点一下直接带入）",
-        "播客与书单精选角度（点一下直接带入）",
+        "播客与书单切片（点一下直接带入）",
+        "quick-chip",
         "getInterleavedDeepSlices",
         "btn-rotate-seeds",
         "btn-rotate-deep",
