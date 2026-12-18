@@ -1236,7 +1236,6 @@
             ${angles.map((a, idx) => {
               const explainText = a.explanation || a.hook || "";
               const reasonText = a.reason || "";
-              const titlesList = Array.isArray(a.sample_titles) ? a.sample_titles : [];
               const isFirst = idx === 0;
               return `
                 <div class="angle-card">
@@ -1257,28 +1256,6 @@
                         <div class="angle-field-label" style="color:var(--gold-ink);">推荐理由</div>
                         <div>${esc(reasonText)}</div>
                       </div>
-                    ` : ""}
-                    ${a.outline ? `
-                      <div class="angle-card-outline">
-                        <div class="angle-field-label" style="color:var(--ink-secondary);">内容推进骨架</div>
-                        <div>${esc(a.outline)}</div>
-                      </div>
-                    ` : ""}
-                    ${(titlesList.length || a.body) ? `
-                      <details class="angle-more-details">
-                        <summary>查看备选标题与完整说明</summary>
-                        <div class="angle-more-body">
-                          ${titlesList.length ? `
-                            <div style="margin-bottom:8px;">
-                              <strong style="color:var(--ink);">备选标题：</strong>
-                              <ul style="margin:4px 0 0;padding-left:16px;">
-                                ${titlesList.map((t) => `<li>${esc(t)}</li>`).join("")}
-                              </ul>
-                            </div>
-                          ` : ""}
-                          ${a.body ? `<div class="markdown-body" style="font-size:12px;">${renderMarkdown(a.body)}</div>` : ""}
-                        </div>
-                      </details>
                     ` : ""}
                   </div>
                   <button type="button" class="btn btn-primary" style="width:100%;" data-choose-angle="${idx}" ${state.running ? "disabled" : ""}>

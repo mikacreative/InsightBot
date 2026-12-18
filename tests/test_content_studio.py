@@ -665,7 +665,9 @@ class TestWorkflows:
         assert "内行检验" in captured[0][0]
         assert "高净值家庭传承规划的三道认知盲区" in captured[0][0]
         assert "切角说明" in captured[0][1]
+        assert "≤55 汉字" in captured[0][1]
         assert "推荐理由" in captured[0][1]
+        assert "≤40 汉字" in captured[0][1]
         assert "内容推进骨架" in captured[0][1]
         assert "6 页图卡骨架" not in captured[0][1]
 
@@ -1271,8 +1273,20 @@ def test_direction_b_mirror_ui_static_contract() -> None:
     app_js = (Path(__file__).resolve().parent.parent / "insightbot" / "content_studio" / "static" / "app.js").read_text(
         encoding="utf-8"
     )
-    # Removed tech jargon, redundant controls, heavy mini-cards, and card kickers must stay absent
-    for removed in ("即时红线预检", "原始 Markdown", "KB 已就绪", "filter-pillar", "f-draft-pages", "activeCard.kicker", "顶部眉标", "quick-mini-card", "quick-cards-grid"):
+    # Removed tech jargon, redundant controls, heavy mini-cards, Step 2 card clutter, and card kickers must stay absent
+    for removed in (
+        "即时红线预检",
+        "原始 Markdown",
+        "KB 已就绪",
+        "filter-pillar",
+        "f-draft-pages",
+        "activeCard.kicker",
+        "顶部眉标",
+        "quick-mini-card",
+        "quick-cards-grid",
+        "angle-card-outline",
+        "查看备选标题与完整说明",
+    ):
         assert removed not in app_js, f"Removed/forbidden UI element still present in app.js: {removed}"
     # Core Direction B Creator Split Canvas markers must be present
     for required in (
@@ -1283,7 +1297,6 @@ def test_direction_b_mirror_ui_static_contract() -> None:
         "切角说明",
         "推荐理由",
         "推荐首选",
-        "查看备选标题与完整说明",
         "专家约采提纲",
         "下载外发脱敏包 (.zip)",
         "最近生成记录",
