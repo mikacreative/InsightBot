@@ -84,6 +84,18 @@ _RE_L03_DEPRECATED = re.compile(
     re.I,
 )
 _RE_L03_META_CONTEXT = re.compile(r"(?:停用|勿用|禁用|已弃用|不要用|不得使用|原名|已升级为|替换为)")
+_RE_PROHIBITION_META = re.compile(
+    r"(?:合规(?:红线|提醒|注意|避雷|要点|底线|提示)|避雷提醒|"
+    r"严禁(?:提及|使用|写|出现|点名|承诺|暗示)|"
+    r"禁止(?:提及|使用|写|出现|点名|承诺|暗示)|"
+    r"切忌|不要(?:写|提|点名|出现|承诺)|勿用|禁用|停用|"
+    r"避免(?:提及|使用|写|出现|点名|承诺)|"
+    r"不可(?:提及|使用|写|出现|点名|承诺)|"
+    r"不得(?:提及|使用|写|出现|点名|承诺))"
+)
+_RE_BAOZHENG_NEG_PREFIX = re.compile(
+    r"(?:(?:非|不|无|未|并不|并非)|(?:不构成|不作|不提供|不代表)[^，。；,;\n]{0,8})$"
+)
 
 _RE_L04_DIVIDEND = re.compile(r"(?:分红|红利|派息|实现率|复归红利|终期红利)")
 _RE_L04_NON_GUARANTEED = re.compile(r"非保证")
@@ -247,6 +259,11 @@ def _line_at(text: str, pos: int) -> str:
     return text[lo + 1 : len(text) if hi == -1 else hi]
 
 
+def _is_prohibition_meta_line(line_text: str) -> bool:
+    """Return True when a line is an explicit compliance reminder or prohibition instruction."""
+    return bool(_RE_PROHIBITION_META.search(line_text or ""))
+
+
 def _normalize_number(token: str) -> str:
     return re.sub(r"\s+", "", token).lower()
 
@@ -302,6 +319,8 @@ def lint_sunlife(
     l01_red_spans: list[tuple[int, int]] = []
 
     for m in _RE_L01_HARD_ABS.finditer(body):
+        if _is_prohibition_meta_line(_line_at(body, m.start())):
+            continue
         l01_red_spans.append(m.span())
         add(
             "L01_BANNED_ABS",
@@ -317,8 +336,11 @@ def lint_sunlife(
         s, e = m.span()
         if _overlaps((s, e), l01_red_spans):
             continue
-        # Exempt: 非保证 / 保证与非保证 / 保证利益 / 保证现金价值
-        if s > 0 and body[s - 1] == "非":
+        if _is_prohibition_meta_line(_line_at(body, s)):
+            continue
+        # Exempt regulatory contrast & genuine negative disclaimers
+        prefix_window = body[max(0, s - 14) : s]
+        if _RE_BAOZHENG_NEG_PREFIX.search(prefix_window):
             continue
         if body[s : s + 5] == "保证与非保":
             continue
@@ -338,6 +360,8 @@ def lint_sunlife(
     for m in _RE_L01_DIYI.finditer(body):
         s, e = m.span()
         if _overlaps((s, e), l01_red_spans):
+            continue
+        if _is_prohibition_meta_line(_line_at(body, s)):
             continue
         if any(body.startswith(ex, s) for ex in _ORDINAL_DIYI_EXEMPTIONS):
             continue
@@ -371,6 +395,8 @@ def lint_sunlife(
 
     # ---------------- L02: 1892 Canada & Wrong Founding City (RED) ----------------
     for m in _RE_L02_1892_CANADA.finditer(body):
+        if _is_prohibition_meta_line(_line_at(body, m.start())):
+            continue
         add(
             "L02_FACT_1892_CANADA",
             "RED",
@@ -381,6 +407,8 @@ def lint_sunlife(
             "修正为「1865 年创立于加拿大蒙特利尔（逾 160 年，现全球总部位于多伦多）；1892 年扎根香港」。",
         )
     for m in _RE_L02_TORONTO_FOUNDING.finditer(body):
+        if _is_prohibition_meta_line(_line_at(body, m.start())):
+            continue
         add(
             "L02_FACT_1892_CANADA",
             "RED",
@@ -394,7 +422,7 @@ def lint_sunlife(
     # ---------------- L03: Deprecated Terms (RED) ----------------
     for m in _RE_L03_DEPRECATED.finditer(body):
         line_text = _line_at(body, m.start())
-        if _RE_L03_META_CONTEXT.search(line_text):
+        if _RE_L03_META_CONTEXT.search(line_text) or _is_prohibition_meta_line(line_text):
             continue
         add(
             "L03_DEPRECATED_TERMS",
@@ -446,6 +474,8 @@ def lint_sunlife(
 
     # ---------------- L06: Eileen Gu Expired Rights & Non-Endorsement (RED) ----------------
     for m in _RE_L06_EILEEN.finditer(body):
+        if _is_prohibition_meta_line(_line_at(body, m.start())):
+            continue
         if _RE_L06_ENDORSE.search(body) or today > EILEEN_GU_EXPIRY_DATE:
             add(
                 "L06_EILEEN_GU",
@@ -717,6 +747,8 @@ def lint_sunlife(
 
     # ---------------- L18: Competitor Brand Mention (RED) ----------------
     for m in _RE_L18_COMPETITOR.finditer(body):
+        if _is_prohibition_meta_line(_line_at(body, m.start())):
+            continue
         add(
             "L18_COMPETITOR_MENTION",
             "RED",

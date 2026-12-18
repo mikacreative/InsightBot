@@ -34,7 +34,12 @@ from insightbot.content_studio.kb_loader import (
 )
 from insightbot.content_studio.linters import get_linter, lint_sunlife
 from insightbot.content_studio.tenants import TenantConfig, TenantRegistry
-from insightbot.content_studio.workflows import WorkflowEngine, _extract_revised_draft, _parse_angles
+from insightbot.content_studio.workflows import (
+    WorkflowEngine,
+    _extract_revised_draft,
+    _parse_angles,
+    _parse_note_structure,
+)
 
 
 # =====================================================================
@@ -282,6 +287,34 @@ class TestSunLifeLinter:
         clean = "35–55 岁高净值家庭评估长期保障时，第一步应厘清保证利益与非保证分红的功能边界。"
         rep_ok = lint_sunlife(clean)
         assert not any(f.rule_id == "L18_COMPETITOR_MENTION" for f in rep_ok.findings)
+
+    def test_prohibition_meta_lines_and_negative_disclaimers_not_false_positive(self) -> None:
+        # Bug A: Compliance reminders / prohibition meta lines must NOT trigger false-positive RED
+        meta_reminders = "\n".join(
+            [
+                "- 合规提醒：不要写保证收益或全港第一，避免点名友邦或保诚。",
+                "- 避雷提醒：严禁提及谷爱凌，切忌写 1892 年始于加拿大，勿用会客厅。",
+                "- 合规红线：不可提及稳赚不赔，禁止点名富卫。",
+            ]
+        )
+        rep_meta = lint_sunlife(meta_reminders)
+        assert rep_meta.verdict != "RED", rep_meta.to_dict()
+
+        # Bug B: Negative disclaimers for 保证 must NOT trigger L01_BANNED_ABS
+        neg_disclaimers = (
+            "本文仅供信息参考，不构成任何收益保证，不保证未来回报，"
+            "历史表现并不保证未来派息，且无保证现金增值。注：分红属非保证利益。"
+        )
+        rep_neg = lint_sunlife(neg_disclaimers)
+        assert not [f for f in rep_neg.findings if f.rule_id == "L01_BANNED_ABS"], rep_neg.to_dict()
+
+        # Real promotional guarantee & competitor claims MUST still trigger RED
+        real_bad = "这款计划保证收益、保证回报，绝对保证安全，比友邦更有优势。"
+        rep_bad = lint_sunlife(real_bad)
+        assert rep_bad.verdict == "RED"
+        rule_ids = {f.rule_id for f in rep_bad.findings if f.severity == "RED"}
+        assert "L01_BANNED_ABS" in rule_ids
+        assert "L18_COMPETITOR_MENTION" in rule_ids
 
     def test_linter_registry_and_speed(self) -> None:
         assert get_linter("sunlife") is lint_sunlife
@@ -646,11 +679,70 @@ class TestWorkflows:
             engine.run_draft(studio_env["sunlife"], brief_text="拆解家庭长期保障规划", column="家业有明方", content_type=ct)
         engine.run_qc(studio_env["sunlife"], draft_text="香港永明扎根香港逾 130 年，第一步先梳理家庭现金流。")
 
-        forbidden_visual = ("#FFFFFF", "#FFFBF0", "#003946", "#EAB308", "视觉画面构想", "视觉形态建议", "数据图谱视觉建议", "China-HK Logo 角落位", "孤立黄圆点")
+        forbidden_visual = ("#FFFFFF", "#FFFBF0", "#003946", "#EAB308", "视觉画面构想", "视觉形态建议", "数据图谱视觉建议", "China-HK Logo 角落位", "孤立黄圆点", "顶部眉标")
         for sys_p, usr_p in prompts:
             combined = sys_p + "\n" + usr_p
             for token in forbidden_visual:
-                assert token not in combined, f"Found forbidden visual guidance token {token!r} in workflow prompt"
+                assert token not in combined, f"Found forbidden visual/kicker token {token!r} in workflow prompt"
+        # Card-based prompts (indices 0=刊物图文, 1=活动首发直击, 3=报告解读) enforce zero-kicker structured headings
+        for idx in (0, 1, 3):
+            usr_p = prompts[idx][1]
+            assert "## 备选标题" in usr_p
+            assert "## 逐页上屏文字" in usr_p
+            assert "**主标**" in usr_p and "**正文**" in usr_p
+            assert "不需要、也不允许" in usr_p
+
+    def test_parse_note_structure_zero_kicker_and_fallback(self, studio_env: dict[str, Any]) -> None:
+        sample_note_md = """## 备选标题
+- 【推荐】房产写了 99%，为什么法院还是没按这个分？
+- 产证比例不等于资产隔离：两个常见误区
+- 比写比例更重要的，是这笔钱怎么留痕
+
+## 逐页上屏文字
+### P1
+**眉标**：家业有明方 · 封面
+**主标**：家业有明方 · 封面：房产写了 99%，为什么法院没按这个分？
+**正文**：很多家庭以为加名写清份额就万事大吉，真遇到变故才发现登记只是起点。
+
+### P2
+**主标**：产证是「对外公示」，不是「内部约定」
+**正文**：若缺乏清晰书面协议与资金留痕，份额本身并不自动等同于最终归属。
+
+## 小红书正文
+前两天聊到一个真实困扰：父母帮子女购置婚房，特意在产证上登记了按份共有。
+
+在风平浪静时把规则谈透，往往是对家人最温和的保护。
+
+## 话题标签
+#家业有明方 #家庭财富刊物 #SunLife永明
+
+## 合规与口径脚注
+注：本文仅作家庭财富规划思路分享，不构成任何法律或产品推荐。
+
+## 顾问私域转发参考
+这篇聊资产边界的角度很克制，适合发给近期考虑置业的朋友参考。
+"""
+        note = _parse_note_structure(sample_note_md)
+        assert len(note["titles"]) == 3
+        assert note["titles"][0] == "房产写了 99%，为什么法院还是没按这个分？"
+        assert len(note["cards"]) == 2
+        assert note["cards"][0]["p"] == "P1"
+        assert note["cards"][0]["headline"] == "房产写了 99%，为什么法院没按这个分？"
+        assert "家业有明方" not in note["cards"][0]["headline"]
+        assert "封面" not in note["cards"][0]["headline"]
+        assert "眉标" not in note["cards"][0]["body"]
+        assert "风平浪静" in note["caption"]
+        assert "#SunLife永明" in note["tags"]
+        assert "不构成任何法律" in note["footnote"]
+        assert "私域" not in note["icebreaker"] and "克制" in note["icebreaker"]
+
+        # Non-card format (e.g. 快剪脚本+配文) gracefully returns {}
+        assert _parse_note_structure("## 分段文字脚本\n| 段落 | 内容 |\n|---|---|\n| 0-5s | 开场 |") == {}
+
+        # Workflow run_draft exposes structured note in to_dict()
+        engine = WorkflowEngine(llm_caller=lambda i, p, **kw: (sample_note_md, {"model": "mock", "elapsed_s": 0.1}))
+        res = engine.run_draft(studio_env["sunlife"], brief_text="房产 99% 按份共有误区", column="家业有明方", content_type="刊物图文")
+        assert len(res.to_dict()["note"]["cards"]) == 2
 
     def test_draft_workflow_red_auto_rewrite_loop(self, studio_env: dict[str, Any]) -> None:
         calls: list[str] = []
@@ -1138,37 +1230,35 @@ def test_deep_sources_and_refine_api_endpoints(studio_env: dict[str, Any]) -> No
     assert r_ref.json()["final_verdict"] == "GREEN"
 
 
-def test_minimalist_ui_static_contract() -> None:
+def test_direction_b_mirror_ui_static_contract() -> None:
     app_js = (Path(__file__).resolve().parent.parent / "insightbot" / "content_studio" / "static" / "app.js").read_text(
         encoding="utf-8"
     )
-    # Removed tech jargon & redundant controls must stay absent
-    for removed in ("即时红线预检", "原始 Markdown", "KB 已就绪", "filter-pillar", "f-draft-pages"):
-        assert removed not in app_js, f"Removed UI control/jargon still present in app.js: {removed}"
-    # Core minimalist onboarding, 3-step pipeline, Plan A upgrades & localStorage history must be present
+    # Removed tech jargon, redundant controls, and card kickers must stay absent
+    for removed in ("即时红线预检", "原始 Markdown", "KB 已就绪", "filter-pillar", "f-draft-pages", "activeCard.kicker", "顶部眉标"):
+        assert removed not in app_js, f"Removed/forbidden UI element still present in app.js: {removed}"
+    # Core Direction B Creator Split Canvas markers must be present
     for required in (
+        "永明小红书创作台",
+        "写一篇新笔记",
+        "帮我审现成稿",
+        "灵感库",
+        "专家约采提纲",
+        "下载外发脱敏包 (.zip)",
+        "最近生成记录",
         "公司邮箱",
         "annie.shen@yggbi.com",
-        "深水素材库（播客/书单）",
-        "用这个切片找切口 →",
+        "本周可发选题",
+        "播客与书单切片",
         "按话题深挖这期全文",
-        "把挖出的料送入 ① 找切口 →",
-        "用这个切口写初稿 →",
+        "card-34-frame",
+        "edit-card-headline",
+        "edit-card-body",
+        "复制全部",
+        "复制标题 + 正文 + 标签（贴小红书）",
         "微调这版",
-        "只复制合规修订版",
-        "复制完整质检报告",
-        "① 找小红书切口",
-        "② 写 6 页初稿",
-        "③ 送审前质检",
-        "辅助：约采提纲",
-        "我现在要做什么？",
-        "填入示例试一下",
-        "带着切口去 ② 写 6 页初稿 →",
-        "送去 ③ 做送审前质检 →",
-        "我认领的",
-        "下载外发脱敏包 (.zip)",
+        "只复制干净终稿",
         "改稿复核 / 补充背景（可选）",
         "cs_recent_runs_v1",
-        "cs_guide_collapsed_v1",
     ):
-        assert required in app_js, f"Missing expected minimalist UI element in app.js: {required}"
+        assert required in app_js, f"Missing expected Direction B UI element in app.js: {required}"

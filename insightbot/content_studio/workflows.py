@@ -40,6 +40,7 @@ class WorkflowResult:
     kb_est_tokens: int = 0
     angles: list[dict[str, Any]] = field(default_factory=list)
     revised_draft: str = ""
+    note: dict[str, Any] = field(default_factory=dict)
     meta: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -58,6 +59,7 @@ class WorkflowResult:
             "kb_est_tokens": self.kb_est_tokens,
             "angles": list(self.angles),
             "revised_draft": self.revised_draft,
+            "note": dict(self.note),
         }
 
 
@@ -156,37 +158,55 @@ def _build_shared_system_prompt(tenant: TenantConfig, kb_context: str) -> str:
 
 def _draft_content_type_instructions(content_type: str, pages: int) -> str:
     ct = (content_type or "刊物图文").strip()
+    structured_skeleton = f"""### 严格输出格式（必须逐节使用以下 Markdown 二级标题，零配色/版式/设计建议）
+**上屏文字铁律**：每一页上屏文字**不需要、也不允许**出现任何栏目名称、封面、尾卡、编号小字（如「01 · xxx」）或顶部小字标签；每页只写干干净净的「主标」和「正文」！
+
+## 备选标题
+- （输出 3 条 ≤20 汉字标题，第 1 条为最推荐项）
+
+## 逐页上屏文字
+（默认按 {pages} 页组织，若信息密度适合 4–8 页可自然收口；每页严格使用 `### P1`、`### P2` ... 标题，每页下仅输出以下两行，严禁加入任何栏目名/封面/尾卡/顶部标签）
+### P1
+**主标**：<大字主标>
+**正文**：<精简上屏正文，建议控制在 45–80 字以内，清透克制>
+
+### P2
+**主标**：<大字主标>
+**正文**：<精简上屏正文>
+（以此类推至末页）
+
+## 小红书正文
+（300–600 字，前两行直接抛真问题，零说教、零推销话术，结尾留克制互动问句）
+
+## 话题标签
+（4–6 枚，单行空格分隔，含官方栏目词 + `#SunLife永明` + 场景词）
+
+## 合规与口径脚注
+（1–2 句可直接置顶首评或文末复用的合规说明：明确出处、不含内地/子组分母、分红非保证、不构成产品推荐）
+
+## 顾问私域转发参考
+（1–2 句克制、非推销的微信转发破冰语）"""
+
     if ct == "活动首发直击":
         return f"""### 载体模板要求：`活动首发直击`（纯文字底稿，零视觉/配色/版式指导）
-1. **元信息**：所属栏目 · 目标读者 · 一句话核心主旨。
-2. **3 个备选标题**（均 ≤20 汉字，标出 `【推荐】`）。
-3. **首发导语（硬规则）**：第一段**必须**写清何时、何地、谁主办、受邀嘉宾身份及核心发布内容；**严禁以“某嘉宾出席”作为首句主新闻**（可用一句金句作钩子，但紧接第二句必须澄清品牌主办与嘉宾受邀身份，严格区分主持与圆桌嘉宾）。
-4. **逐页上屏文字（P1–P{pages}）**：每页**仅输出** `眉标` + `主标` + `精简上屏文字`（单页信息克制，严禁写画面构想、配色色号、字体或 Logo 摆放）。
-5. **小红书正文（300–600 字）**：品牌主视角展开现场洞察，零说教、零硬广推销。
-6. **话题标签（4–6 枚）** + **合规与口径脚注** + **1–2 句顾问私域微信转发破冰话术**。"""
+- **首发导语硬规则**：`## 小红书正文` 第一段**必须**写清何时、何地、谁主办、受邀嘉宾身份及核心发布内容；**严禁以“某嘉宾出席”作为首句主新闻**（可用一句金句作钩子，但紧接第二句必须澄清品牌主办与嘉宾受邀身份，严格区分主持与圆桌嘉宾）。
+
+{structured_skeleton}"""
     if ct == "快剪脚本+配文":
         return """### 载体模板要求：`快剪脚本+配文`（纯文字脚本，不做美术指导）
 1. **元信息**：所属栏目 · 目标读者 · 目标时长（30–60 秒）· 一句话核心主旨。
-2. **3 个备选标题**（均 ≤20 汉字，标出 `【推荐】`）。
-3. **分段文字脚本表**（Markdown 表格）：列严格为 `段落/时长 | 拍摄事件要点（仅写内容事实，不做美指） | 屏幕字幕/花字文案 | 候选同期声 SOT（须标 [随现场素材调整]）`。
-4. **简短不重复的配文（Caption，≤180 字）**：仅用 1 个核心问题或反差钩子把读者引入视频，**严禁把活动全貌或脚本逐句复述一遍**。
-5. **话题标签（4–6 枚）** + **合规与口径脚注** + **1–2 句顾问私域微信转发破冰话术**。"""
+2. **## 备选标题**：3 条 ≤20 汉字标题。
+3. **## 分段文字脚本**（Markdown 表格）：列严格为 `段落/时长 | 拍摄事件要点（仅写内容事实，不做美指） | 屏幕字幕/花字文案 | 候选同期声 SOT（须标 [随现场素材调整]）`。
+4. **## 小红书正文**（≤180 字简短不重复配文）：仅用 1 个核心问题或反差钩子把读者引入视频，**严禁把活动全貌或脚本逐句复述一遍**。
+5. **## 话题标签**（4–6 枚）+ **## 合规与口径脚注** + **## 顾问私域转发参考**（1–2 句）。"""
     if ct == "报告解读":
         return f"""### 载体模板要求：`报告解读`（纯文字底稿，零视觉/配色/版式指导）
-1. **元信息**：所属栏目 · 目标读者 · 一句话核心主旨。
-2. **3 个备选标题**（均 ≤20 汉字，标出 `【推荐】`）。
-3. **立题开篇（硬规则）**：开篇必须先立**「为什么这个问题/维度本身成立」**（例如为什么单一指标/传统视角不够看），再呈现核心数据与分析框架。
-4. **归属清晰（硬规则）**：明确区分报告发布方、第三方调研执行方与品牌案例，**严禁暗示永明直接收集用户隐私数据**；若涉及永明亚洲调研（52%/59%/77%）须在正文与上屏文字双处注明「覆盖亚洲六地，不含中国内地」及子组分母。
-5. **逐页上屏文字（P1–P{pages}）**：每页**仅输出** `眉标` + `主标` + `精简上屏文字`（纯文字信息结构，不输出任何配色、排版或设计指导）。
-6. **小红书正文（300–600 字）** + **话题标签（4–6 枚）** + **合规与口径脚注** + **1–2 句顾问私域微信转发破冰话术**。"""
+- **立题开篇硬规则**：开篇必须先立**「为什么这个问题/维度本身成立」**（例如为什么单一指标/传统视角不够看），再呈现核心数据与分析框架。
+- **归属清晰硬规则**：明确区分报告发布方、第三方调研执行方与品牌案例，**严禁暗示永明直接收集用户隐私数据**；若涉及永明亚洲调研（52%/59%/77%）须在正文与上屏文字双处注明「覆盖亚洲六地，不含中国内地」及子组分母。
+
+{structured_skeleton}"""
     return f"""### 载体模板要求：`刊物图文`（纯文字底稿，零视觉/配色/版式指导）
-1. **元信息**：仅输出 `所属栏目` · `目标读者` · `一句话主旨`（严禁出现色号、版式风格、字体或 Logo 位置建议）。
-2. **3 个备选标题**（均 ≤20 汉字，明确标出 `【推荐】`）。
-3. **逐页上屏文字（P1–P{pages}）**：每页**仅输出** `顶部眉标` + `主标` + `精简上屏文字`（单页信息克制，懂底层、点到即止；严禁描述画面构想、视觉风格、配色或 Logo 角落位）。
-4. **小红书完整正文（Caption）**：300–600 字，前两行直接抛真问题，零说教、零推销话术，结尾留克制互动问句。
-5. **话题标签**：4–6 枚（含官方栏目词 + `#SunLife永明` + 场景词）。
-6. **合规与口径脚注**：可直接置顶首评/文末复用（明确出处、不含内地/子组分母、分红非保证、不构成产品推荐）。
-7. **顾问私域转发破冰话术**：1–2 句克制、非推销的微信转发语。"""
+{structured_skeleton}"""
 
 
 def _detect_llm_qc_verdict(markdown: str) -> Literal["RED", "YELLOW", "GREEN"]:
@@ -239,15 +259,128 @@ def _parse_angles(markdown: str, valid_columns: tuple[str, ...] | list[str] = ()
                 if c in block:
                     chosen_col = c
                     break
+        hook_m = re.search(
+            r"(?:高净值真实心理卡点|心理卡点|切入点|受众痛点)\s*\**\s*[：:]\s*([^\n]+)",
+            block,
+        )
+        outline_m = re.search(
+            r"(?:6\s*页内容推进骨架|内容推进骨架|推进骨架)\s*\**\s*[：:]\s*([^\n]+)",
+            block,
+        )
         parsed.append(
             {
                 "index": int(m.group(1)),
                 "title": title,
                 "column": chosen_col,
+                "hook": re.sub(r"^\*\*|\*\*$", "", hook_m.group(1).strip()).strip() if hook_m else "",
+                "outline": re.sub(r"^\*\*|\*\*$", "", outline_m.group(1).strip()).strip() if outline_m else "",
                 "body": block,
             }
         )
     return parsed
+
+
+_NOTE_SECTION_RE = re.compile(r"(?m)^##\s+([^\n]+)$")
+_NOTE_CARD_RE = re.compile(r"(?m)^###\s*(P\d{1,2})\b[^\n]*$", re.I)
+_KICKER_LINE_RE = re.compile(r"(?m)^\s*(?:[-*]\s*)?\*{0,2}(?:顶部)?眉标\*{0,2}\s*[：:][^\n]*\n?")
+_KICKER_PREFIX_RE = re.compile(
+    r"^(?:(?:家业有明方|保障有明解|思考有明见|时间有明迹|新事有明讯)\s*[·•|｜:\-—]\s*)?"
+    r"(?:封面|尾卡|0?\d\s*[·•])(?:\s*[：:·•\-—]\s*)?"
+)
+
+
+def _strip_kicker_prefix(text: str) -> str:
+    cleaned = (text or "").strip()
+    cleaned = _KICKER_PREFIX_RE.sub("", cleaned).strip()
+    return cleaned
+
+
+def _parse_note_structure(markdown: str) -> dict[str, Any]:
+    """Deterministically parse a pure-text XHS note into structured titles, P1-PN cards, caption, tags, footnote, icebreaker.
+
+    Returns {} gracefully for non-card formats (e.g. 快剪脚本+配文) or unparseable output so UI falls back cleanly.
+    """
+    text = (markdown or "").strip()
+    if not text:
+        return {}
+
+    sec_matches = list(_NOTE_SECTION_RE.finditer(text))
+    sections: dict[str, str] = {}
+    for idx, m in enumerate(sec_matches):
+        heading = m.group(1).strip()
+        start = m.end()
+        end = sec_matches[idx + 1].start() if idx + 1 < len(sec_matches) else len(text)
+        body = text[start:end].strip()
+        if "备选标题" in heading or "标题" == heading:
+            sections["titles"] = body
+        elif "逐页上屏文字" in heading or "上屏文字" in heading:
+            sections["cards"] = body
+        elif "小红书正文" in heading or "正文" == heading:
+            sections["caption"] = body
+        elif "话题标签" in heading or "标签" in heading:
+            sections["tags"] = body
+        elif "合规" in heading and "脚注" in heading:
+            sections["footnote"] = body
+        elif "私域" in heading or "转发" in heading:
+            sections["icebreaker"] = body
+
+    cards_raw = sections.get("cards", "")
+    if not cards_raw:
+        return {}
+
+    card_matches = list(_NOTE_CARD_RE.finditer(cards_raw))
+    if not card_matches:
+        return {}
+
+    cards: list[dict[str, str]] = []
+    for idx, m in enumerate(card_matches):
+        p_label = m.group(1).upper()
+        start = m.end()
+        end = card_matches[idx + 1].start() if idx + 1 < len(card_matches) else len(cards_raw)
+        chunk = _KICKER_LINE_RE.sub("", cards_raw[start:end]).strip()
+        if not chunk:
+            continue
+
+        h_m = re.search(
+            r"(?:[-*]\s*)?\*{0,2}(?:主标|标题)\*{0,2}\s*[：:]\s*(.*?)(?=\n\s*(?:[-*]\s*)?\*{0,2}(?:正文|上屏正文|上屏文字|内容)\*{0,2}\s*[：:]|\Z)",
+            chunk,
+            flags=re.S,
+        )
+        b_m = re.search(
+            r"(?:[-*]\s*)?\*{0,2}(?:正文|上屏正文|上屏文字|内容)\*{0,2}\s*[：:]\s*(.*)",
+            chunk,
+            flags=re.S,
+        )
+        if h_m:
+            headline = _strip_kicker_prefix(h_m.group(1).strip())
+            body = _strip_kicker_prefix(b_m.group(1).strip()) if b_m else ""
+        else:
+            lines = [ln.strip() for ln in chunk.splitlines() if ln.strip()]
+            headline = _strip_kicker_prefix(lines[0]) if lines else ""
+            body = _strip_kicker_prefix("\n".join(lines[1:])) if len(lines) > 1 else ""
+
+        if headline or body:
+            cards.append({"p": p_label, "headline": headline, "body": body})
+
+    if not cards:
+        return {}
+
+    titles: list[str] = []
+    for ln in sections.get("titles", "").splitlines():
+        cleaned = re.sub(r"^\s*(?:[-*•]|\d+[\.\、\)])\s*", "", ln).strip()
+        cleaned = re.sub(r"^【推荐】\s*|\s*【推荐】$", "", cleaned).strip()
+        cleaned = re.sub(r"^\*\*|\*\*$", "", cleaned).strip()
+        if cleaned and not cleaned.startswith("（"):
+            titles.append(cleaned)
+
+    return {
+        "titles": titles[:5],
+        "cards": cards,
+        "caption": sections.get("caption", "").strip(),
+        "tags": " ".join(sections.get("tags", "").split()),
+        "footnote": sections.get("footnote", "").strip(),
+        "icebreaker": sections.get("icebreaker", "").strip(),
+    }
 
 
 _REVISED_HEADING_RE = re.compile(
@@ -445,6 +578,7 @@ class WorkflowEngine:
                     verified_kb_text=kb["verified_facts_text"],
                 )
 
+        parsed_note = _parse_note_structure(final_md) if chosen_type != "快剪脚本+配文" else {}
         return WorkflowResult(
             workflow="draft",
             markdown=final_md,
@@ -457,6 +591,7 @@ class WorkflowEngine:
             kb_warning=kb["warning"],
             loaded_kb_files=kb["loaded_files"],
             kb_est_tokens=kb["est_tokens"],
+            note=parsed_note,
             meta=meta,
         )
 
@@ -501,6 +636,7 @@ class WorkflowEngine:
 
 ### 硬性约束
 - 严格执行纯文字聚焦原则（严禁输出任何配色色号、版式风格、字体或 Logo 摆放建议）。
+- **保持零小字结构化格式**：若原稿为图文笔记，必须完整保留 `## 备选标题`、`## 逐页上屏文字`（`### P1`..`### PN` 下仅保留 `**主标**` 与 `**正文**`，严禁添加任何栏目名称、封面、尾卡或顶部小字）、`## 小红书正文`、`## 话题标签`、`## 合规与口径脚注`、`## 顾问私域转发参考` 二级标题结构。
 - 严禁点名提及同业竞品；严禁删掉必要的合规脚注（如分红非保证、不含中国内地口径、香港永明金融有限公司评级主体等）；未核实数字一律标 `[待核]`。
 - 请直接输出微调后的完整纯文字成稿，不要解释修改过程。"""
 
@@ -554,6 +690,7 @@ class WorkflowEngine:
                     verified_kb_text=kb["verified_facts_text"],
                 )
 
+        parsed_note = _parse_note_structure(final_md) if chosen_type != "快剪脚本+配文" else {}
         return WorkflowResult(
             workflow="refine",
             markdown=final_md,
@@ -566,6 +703,7 @@ class WorkflowEngine:
             kb_warning=kb["warning"],
             loaded_kb_files=kb["loaded_files"],
             kb_est_tokens=kb["est_tokens"],
+            note=parsed_note,
             meta=meta,
         )
 
