@@ -573,6 +573,9 @@ def test_posts_published_summary_strict_whitelist_and_legacy_line_rename(tmp_pat
         "status",
         "lead_80c",
         "legacy_line",
+        "collect_like_ratio",
+        "share_like_ratio",
+        "traffic_signal",
     }
     for post in summary["posts"]:
         assert set(post.keys()) == expected_keys
@@ -720,7 +723,7 @@ def test_cli_dry_run_and_full_export_with_manifest_sha256_and_external_packs(
     manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["schema_version"] == "1.0"
     assert manifest["pack_type"] == "internal_kb"
-    assert manifest["totals"]["file_count"] == 8
+    assert manifest["totals"]["file_count"] == 9
     assert manifest["source_audit_flags"]["leak_scan_passed"] is True
 
     for entry in manifest["files"]:

@@ -37,6 +37,7 @@ EILEEN_GU_EXPIRY_DATE = "2026-11-27"
 
 DEFAULT_SOURCE_DIR = Path("/Volumes/Elements/Work/Sun Life")
 DEFAULT_OUTPUT_DIR = Path("~/.local/state/insightbot-adaptive/kb_staging/sunlife_agent_kb")
+DEFAULT_SNAPSHOTS_PATH = Path("~/.local/state/insightbot-adaptive/slhk_daily_snapshots.jsonl")
 DEFAULT_SSH_KEY = Path("~/.ssh/macmini_tencent")
 DEFAULT_REMOTE_HOST = "ubuntu@111.229.166.6"
 DEFAULT_REMOTE_DIR = "/home/ubuntu/sunlife_agent_kb"
@@ -96,6 +97,7 @@ REL_PROTOTYPES_V3 = Path(
     "08_RedNote/01_plan/prototypes_v3_all5pillars_20261210/Copy_SunLife_XHSAll5Pillars_20261210.md"
 )
 REL_POSTS_JSON = Path("08_RedNote/09_tracking/posts.json")
+REL_GOLDEN_POSTS_YAML = Path("08_RedNote/01_plan/agent_kb_sources/golden_posts_2027.yaml")
 REL_HNW_SYNTHESIS = Path(
     "03_Projects/11_135_Campaign/research/02_hnw_legacy_insights_synthesis_20261213.md"
 )
@@ -1018,8 +1020,14 @@ def build_column_demos_sanitized(
         text, fix_count = re.subn(r"逾\s*135\s*年", "逾 130 年", text)
     audit_flags["demo_135_to_130_fixes"] = fix_count
 
-    # 5. Append condensed `新事有明讯` demo (Demo 06) right before the closing checklist
+    # 5. Append Day-30 manually curated golden posts (zero-op when YAML absent/empty)
+    golden_section = _extract_golden_posts_section(source_dir, as_of_date, audit_flags)
+
+    # 6. Append condensed `新事有明讯` demo (Demo 06) right before the closing checklist
     xinyou_demo = _extract_xinyou_demo(source_dir, as_of_date)
+    extra_demos = xinyou_demo
+    if golden_section:
+        extra_demos = extra_demos.rstrip() + "\n\n---\n\n" + golden_section
     checklist_marker = "## 全篇 5 篇上线前品牌与合规自检清单"
     if checklist_marker in text:
         head, tail = text.split(checklist_marker, 1)
@@ -1027,12 +1035,12 @@ def build_column_demos_sanitized(
         combined = (
             head.rstrip()
             + "\n\n---\n\n"
-            + xinyou_demo
+            + extra_demos
             + "\n\n---\n\n## 全栏目示范稿上线前品牌与合规自检参考"
             + tail
         )
     else:
-        combined = text.rstrip() + "\n\n---\n\n" + xinyou_demo + "\n"
+        combined = text.rstrip() + "\n\n---\n\n" + extra_demos + "\n"
 
     # Update table overview mention so readers know Demo 06 covers 新事有明讯
     combined = combined.replace(
@@ -1046,6 +1054,117 @@ def build_column_demos_sanitized(
     return combined.rstrip() + "\n"
 
 
+def _extract_golden_posts_section(
+    source_dir: Path,
+    as_of_date: date,
+    audit_flags: dict[str, Any],
+) -> str:
+    """Optionally append Day-30 manually curated 2027 golden posts from `golden_posts_2027.yaml`.
+
+    Strictly a no-op when the file is missing or its `posts` list is empty.
+    """
+    yaml_path = source_dir / REL_GOLDEN_POSTS_YAML
+    if not yaml_path.is_file():
+        audit_flags["golden_posts_loaded"] = 0
+        return ""
+    try:
+        import yaml  # type: ignore[import-untyped]
+
+        raw_cfg = yaml.safe_load(yaml_path.read_text(encoding="utf-8")) or {}
+    except Exception:
+        audit_flags["golden_posts_loaded"] = 0
+        return ""
+    entries = raw_cfg.get("posts") if isinstance(raw_cfg, dict) else []
+    if not isinstance(entries, list) or not entries:
+        audit_flags["golden_posts_loaded"] = 0
+        return ""
+
+    posts_path = source_dir / REL_POSTS_JSON
+    if not posts_path.is_file():
+        audit_flags["golden_posts_loaded"] = 0
+        return ""
+    raw_ledger = json.loads(posts_path.read_text(encoding="utf-8"))
+    raw_posts = raw_ledger.get("posts") or {}
+    post_map: dict[str, dict[str, Any]] = {}
+    if isinstance(raw_posts, dict):
+        for k, v in raw_posts.items():
+            if isinstance(v, dict):
+                post_map[str(k)] = v
+                if v.get("id"):
+                    post_map[str(v["id"])] = v
+    elif isinstance(raw_posts, list):
+        for v in raw_posts:
+            if isinstance(v, dict) and v.get("id"):
+                post_map[str(v["id"])] = v
+
+    tracking_root = (source_dir / "08_RedNote/09_tracking").resolve()
+    valid_entries = [
+        e for e in entries if isinstance(e, dict) and str(e.get("post_id") or "").strip()
+    ]
+    # Newest approved_date first, cap at 3 per column
+    valid_entries.sort(key=lambda e: str(e.get("approved_date") or ""), reverse=True)
+    per_col_count: dict[str, int] = {}
+    blocks: list[str] = []
+
+    for e in valid_entries:
+        pid = str(e.get("post_id") or "").strip()
+        column = str(e.get("column") or "未分类").strip()
+        why_golden = str(e.get("why_golden") or "").strip()
+        approved_date = str(e.get("approved_date") or "").strip()
+        if per_col_count.get(column, 0) >= 3:
+            continue
+        post = post_map.get(pid)
+        if not post:
+            continue
+        local_dir = str(post.get("local_dir") or "").strip()
+        if not local_dir:
+            continue
+        post_md_path = (tracking_root / local_dir / "post.md").resolve()
+        try:
+            post_md_path.relative_to(tracking_root)
+        except ValueError:
+            continue
+        if not post_md_path.is_file():
+            continue
+
+        body = strip_yaml_frontmatter(post_md_path.read_text(encoding="utf-8", errors="replace"))
+        # Keep only the clean ## 正文 section when present
+        m_body = re.search(r"(?m)^##\s*正文\s*$", body)
+        if m_body:
+            rest = body[m_body.end() :]
+            m_next = re.search(r"(?m)^##\s+", rest)
+            if m_next:
+                rest = rest[: m_next.start()]
+            body = rest.strip()
+        body = re.sub(r"#([^#\n]+)\[话题\]#", r"#\1", body)
+        body = re.sub(r"/Users/[A-Za-z0-9._-]+/[^\s`)\]]+", "[已脱敏内部路径]", body)
+        body = re.sub(r"https?://www\.xiaohongshu\.com/\S+", "", body).strip()
+        if as_of_date < ANNIVERSARY_135_DATE:
+            body = re.sub(r"逾\s*135\s*年", "逾 130 年", body)
+        body = body[:1800].strip()
+        if not body:
+            continue
+
+        per_col_count[column] = per_col_count.get(column, 0) + 1
+        title = str(post.get("title") or pid).strip()
+        blocks.append(
+            "\n".join(
+                [
+                    f"### 标杆实发｜`{column}` · {title}",
+                    f"- **入选时间**：{approved_date or '待标注'}",
+                    f"- **标杆理由**：{why_golden or '人工审核通过的 2027 高质量实发'}",
+                    "",
+                    body,
+                ]
+            )
+        )
+
+    audit_flags["golden_posts_loaded"] = len(blocks)
+    if not blocks:
+        return ""
+    return "## 2027 人工精选实发标杆（Golden Posts）\n\n" + "\n\n---\n\n".join(blocks)
+
+
 def _make_lead_80c(desc: str) -> str:
     """Clean hashtag clutter and whitespace, returning a compact 80-char lead preview."""
     if not desc:
@@ -1055,31 +1174,116 @@ def _make_lead_80c(desc: str) -> str:
     return cleaned[:80]
 
 
-def build_posts_published_summary(source_dir: Path, audit_flags: dict[str, Any]) -> str:
-    """Build `07_posts_published_summary.json` with strict field whitelist & legacy_line rename."""
+def detect_daily_boost_spikes(snapshots_path: Path | None) -> set[str]:
+    """Detect post IDs with a single-day spike (Δlikes >= 250 and Δcollects/Δlikes < 0.08)."""
+    if snapshots_path is None:
+        return set()
+    resolved = snapshots_path.expanduser()
+    if not resolved.is_file():
+        return set()
+    rows: list[dict[str, Any]] = []
+    for line in resolved.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict) and obj.get("date") and isinstance(obj.get("posts"), dict):
+            rows.append(obj)
+    if len(rows) < 2:
+        return set()
+    rows.sort(key=lambda r: str(r.get("date") or ""))
+    spike_ids: set[str] = set()
+    for prev_row, cur_row in zip(rows, rows[1:]):
+        prev_posts = prev_row.get("posts") or {}
+        cur_posts = cur_row.get("posts") or {}
+        for pid, cur in cur_posts.items():
+            prev = prev_posts.get(pid)
+            if not isinstance(cur, dict) or not isinstance(prev, dict):
+                continue
+            d_likes = int(cur.get("likes") or 0) - int(prev.get("likes") or 0)
+            d_collects = max(0, int(cur.get("collects") or 0) - int(prev.get("collects") or 0))
+            if d_likes >= 250 and (d_collects / max(d_likes, 1)) < 0.08:
+                spike_ids.add(str(pid))
+    return spike_ids
+
+
+def compute_traffic_signals(
+    item: dict[str, Any],
+    *,
+    post_id: str,
+    raw_date: str,
+    spike_ids: set[str],
+    as_of_date: date,
+) -> tuple[float, float, str]:
+    """Compute (collect_like_ratio, share_like_ratio, traffic_signal) for one post."""
+    likes = int(item.get("likes") or 0)
+    collects = int(item.get("collects") or 0)
+    shares = int(item.get("shares") or 0)
+    status = str(item.get("status") or "").strip()
+
+    cl_ratio = round(collects / max(likes, 1), 3)
+    sl_ratio = round(shares / max(likes, 1), 3)
+
+    age_days: int | None = None
+    if len(raw_date) >= 10:
+        try:
+            pub_date = date.fromisoformat(raw_date[:10])
+            age_days = (as_of_date - pub_date).days
+        except ValueError:
+            age_days = None
+
+    if age_days is not None and 0 <= age_days < 7 and status != "已定格":
+        signal = "early_tracking"
+    elif post_id in spike_ids or (likes >= 500 and cl_ratio < 0.08):
+        signal = "suspected_boost"
+    elif likes >= 30 and cl_ratio >= 0.40:
+        signal = "organic_high_save"
+    else:
+        signal = "normal"
+
+    return cl_ratio, sl_ratio, signal
+
+
+def _analyze_published_posts(
+    source_dir: Path,
+    *,
+    as_of_date: date,
+    snapshots_path: Path | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]], set[str]]:
     posts_path = source_dir / REL_POSTS_JSON
     if not posts_path.is_file():
         raise FileNotFoundError(f"Required posts.json not found: {posts_path}")
 
     raw = json.loads(posts_path.read_text(encoding="utf-8"))
     raw_posts = raw.get("posts", [])
+    pairs: list[tuple[str, dict[str, Any]]] = []
     if isinstance(raw_posts, dict):
-        post_iterable = list(raw_posts.values())
+        pairs = [(str(k), v) for k, v in raw_posts.items() if isinstance(v, dict)]
     elif isinstance(raw_posts, list):
-        post_iterable = raw_posts
+        pairs = [(str(v.get("id") or idx), v) for idx, v in enumerate(raw_posts) if isinstance(v, dict)]
     else:
         raise ValueError(f"Unexpected `posts` container type in {posts_path}: {type(raw_posts)}")
 
+    spike_ids = detect_daily_boost_spikes(snapshots_path)
     sanitized_posts: list[dict[str, Any]] = []
-    for item in post_iterable:
-        if not isinstance(item, dict):
-            continue
+    for key_id, item in pairs:
+        pid = str(item.get("id") or key_id).strip()
         raw_date = str(item.get("publish_date") or item.get("date") or "").strip()
         if not raw_date and item.get("publish_time"):
             raw_date = str(item["publish_time"])[:10]
         raw_tags = item.get("tags") or []
         tags = [str(t).strip() for t in raw_tags if str(t).strip()][:6]
         lead = str(item.get("lead_80c") or "").strip() or _make_lead_80c(str(item.get("desc") or ""))
+        cl_ratio, sl_ratio, signal = compute_traffic_signals(
+            item,
+            post_id=pid,
+            raw_date=raw_date,
+            spike_ids=spike_ids,
+            as_of_date=as_of_date,
+        )
 
         sanitized_posts.append(
             {
@@ -1100,12 +1304,33 @@ def build_posts_published_summary(source_dir: Path, audit_flags: dict[str, Any])
                     if "content_line" in item
                     else item.get("legacy_line", "")
                 ).strip(),
+                "collect_like_ratio": cl_ratio,
+                "share_like_ratio": sl_ratio,
+                "traffic_signal": signal,
             }
         )
 
     sanitized_posts.sort(key=lambda row: (row["date"], row["title"]), reverse=True)
+    return raw, sanitized_posts, spike_ids
+
+
+def build_posts_published_summary(
+    source_dir: Path,
+    audit_flags: dict[str, Any],
+    *,
+    as_of_date: date | None = None,
+    snapshots_path: Path | None = None,
+) -> str:
+    """Build `07_posts_published_summary.json` with strict field whitelist, denoising ratios & legacy_line rename."""
+    effective_date = as_of_date or date.today()
+    raw, sanitized_posts, spike_ids = _analyze_published_posts(
+        source_dir,
+        as_of_date=effective_date,
+        snapshots_path=snapshots_path,
+    )
     audit_flags["posts_published_count"] = len(sanitized_posts)
     audit_flags["posts_stripped_fields"] = list(POSTS_STRIPPED_FIELDS)
+    audit_flags["daily_boost_spike_count"] = len(spike_ids)
 
     account_info = raw.get("account") or {}
     payload = {
@@ -1120,6 +1345,69 @@ def build_posts_published_summary(source_dir: Path, audit_flags: dict[str, Any])
         "posts": sanitized_posts,
     }
     return json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+
+
+def build_performance_signals_md(
+    sanitized_posts: list[dict[str, Any]],
+    *,
+    as_of_date: date,
+) -> str:
+    """Build compact `09_performance_signals.md` (~500-700 tok) strictly for /angle topic & pitfall hints."""
+    organic_high = [p for p in sanitized_posts if p.get("traffic_signal") == "organic_high_save"]
+    organic_high.sort(
+        key=lambda r: (float(r.get("collect_like_ratio") or 0), int(r.get("collects") or 0)),
+        reverse=True,
+    )
+    top_organic = organic_high[:5]
+
+    boosted = [p for p in sanitized_posts if p.get("traffic_signal") == "suspected_boost"]
+    boosted.sort(
+        key=lambda r: (float(r.get("collect_like_ratio") or 0), -int(r.get("likes") or 0))
+    )
+    top_boosted = boosted[:3]
+
+    lines = [
+        f"# 近期实发数据去噪信号（更新至 {as_of_date.isoformat()}）",
+        "",
+        "> **使用边界（必读）**：本文件**仅用于选题方向与标题避坑参考**，**严禁模仿历史旧帖或公关公告栏文风**。",
+        "> 系统已按「藏赞比 = 收藏 ÷ 点赞」与每日增速尖峰自动区分高净值真干货与疑似投流/大节点放大帖。",
+        "",
+        "## 一、高藏赞比真干货方向 Top 5（自然留存强）",
+        "",
+    ]
+    if top_organic:
+        for i, p in enumerate(top_organic, start=1):
+            lines.append(
+                f"{i}. **{p['title']}**（藏赞比 `{p['collect_like_ratio']:.2f}`｜收藏 {p['collects']} · 转发 {p['shares']} · 点赞 {p['likes']}）"
+            )
+    else:
+        lines.append("- 暂无达到阈值（likes ≥ 30 且藏赞比 ≥ 0.40）的高留存样本。")
+
+    lines.extend(
+        [
+            "",
+            "## 二、高赞低藏反面提醒 Top 3（疑似投流 / 大节点公告感）",
+            "",
+        ]
+    )
+    if top_boosted:
+        for i, p in enumerate(top_boosted, start=1):
+            lines.append(
+                f"{i}. **{p['title']}**（点赞 {p['likes']} · 收藏仅 {p['collects']} · 藏赞比 `{p['collect_like_ratio']:.2f}`）— 切口避免写成活动盛况/公告栏回顾。"
+            )
+    else:
+        lines.append("- 暂无疑似投流或高赞低藏尖峰样本。")
+
+    lines.extend(
+        [
+            "",
+            "## 三、给选题与切口的启示",
+            "- 高净值读者更愿意为「认知框架 / 自查清单 / 家庭决策真问题」默默收藏，而非单纯的热闹盛况。",
+            "- 以上老帖数据只负责筛方向，**成稿语感与结构仍严格对齐 2027「一本家庭财富刊物」新标准**。",
+            "",
+        ]
+    )
+    return "\n".join(lines)
 
 
 def build_hnw_strategy_synthesis(source_dir: Path, audit_flags: dict[str, Any]) -> str:
@@ -1254,9 +1542,11 @@ def build_internal_kb(
     source_dir: Path,
     *,
     as_of_date: date | None = None,
+    snapshots_path: Path | None = None,
 ) -> tuple[dict[str, str], dict[str, Any]]:
-    """Build all 8 content files + `manifest.json` in memory and run fail-closed internal leak scan."""
+    """Build all 9 content files + `manifest.json` in memory and run fail-closed internal leak scan."""
     effective_date = as_of_date or date.today()
+    effective_snapshots = snapshots_path if snapshots_path is not None else DEFAULT_SNAPSHOTS_PATH
     audit_flags: dict[str, Any] = {
         "fact_sheet_fixed_records": [],
         "fact_sheet_split_records": [],
@@ -1264,11 +1554,38 @@ def build_internal_kb(
         "fact_sheet_expired_redline_records": [],
         "corrupted_wecom_json_cleaned": 0,
         "demo_135_to_130_fixes": 0,
+        "golden_posts_loaded": 0,
         "posts_published_count": 0,
         "posts_stripped_fields": [],
+        "daily_boost_spike_count": 0,
         "skill_fallbacks_used": [],
         "leak_scan_passed": False,
     }
+
+    raw_ledger, sanitized_posts, spike_ids = _analyze_published_posts(
+        source_dir,
+        as_of_date=effective_date,
+        snapshots_path=effective_snapshots,
+    )
+    audit_flags["posts_published_count"] = len(sanitized_posts)
+    audit_flags["posts_stripped_fields"] = list(POSTS_STRIPPED_FIELDS)
+    audit_flags["daily_boost_spike_count"] = len(spike_ids)
+    account_info = raw_ledger.get("account") or {}
+    posts_summary_json = json.dumps(
+        {
+            "schema_version": SCHEMA_VERSION,
+            "account_name": str(account_info.get("name") or "香港永明金融"),
+            "source_updated_at": str(raw_ledger.get("updated_at") or ""),
+            "post_count": len(sanitized_posts),
+            "legacy_line_warning": (
+                "legacy_line 为 2026 历史旧栏目分类，严禁用于 2027 新稿栏目命名；"
+                "新稿必须严格使用五大官方栏目（家业有明方 / 保障有明解 / 思考有明见 / 时间有明迹 / 新事有明讯）。"
+            ),
+            "posts": sanitized_posts,
+        },
+        ensure_ascii=False,
+        indent=2,
+    ) + "\n"
 
     files: dict[str, str] = {
         "01_brand_facts_verified.md": build_brand_facts_verified(source_dir, audit_flags),
@@ -1283,8 +1600,11 @@ def build_internal_kb(
         "06_column_demos_sanitized.md": build_column_demos_sanitized(
             source_dir, audit_flags, as_of_date=effective_date
         ),
-        "07_posts_published_summary.json": build_posts_published_summary(source_dir, audit_flags),
+        "07_posts_published_summary.json": posts_summary_json,
         "08_hnw_strategy_synthesis.md": build_hnw_strategy_synthesis(source_dir, audit_flags),
+        "09_performance_signals.md": build_performance_signals_md(
+            sanitized_posts, as_of_date=effective_date
+        ),
     }
 
     findings = scan_for_leaks(files, mode="internal")
@@ -1337,6 +1657,7 @@ def build_external_pack(
         "stripped_files": [
             "07_posts_published_summary.json",
             "08_hnw_strategy_synthesis.md",
+            "09_performance_signals.md",
         ],
         "qc_internal_evidence_anonymized": True,
         "demo_135_to_130_fixes": internal_audit_flags.get("demo_135_to_130_fixes", 0),
@@ -1536,6 +1857,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Optional ISO date override (YYYY-MM-DD) for deterministic date-sensitive rules",
     )
     parser.add_argument(
+        "--snapshots-path",
+        type=Path,
+        default=DEFAULT_SNAPSHOTS_PATH,
+        help=f"Optional SLHK daily snapshots JSONL for spike detection (default: {DEFAULT_SNAPSHOTS_PATH})",
+    )
+    parser.add_argument(
         "--ssh-key",
         type=Path,
         default=DEFAULT_SSH_KEY,
@@ -1563,7 +1890,9 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         internal_files, internal_manifest = build_internal_kb(
-            source_dir, as_of_date=effective_date
+            source_dir,
+            as_of_date=effective_date,
+            snapshots_path=args.snapshots_path,
         )
         external_files: dict[str, str] | None = None
         external_manifest: dict[str, Any] | None = None

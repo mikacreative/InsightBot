@@ -44,6 +44,7 @@ from .kb_loader import (
     load_seeds,
 )
 from .linters import get_linter
+from .telemetry import CLIENT_ALLOWED_EVENTS, TelemetryStore
 from .tenants import TenantConfig, TenantRegistry
 from .workflows import LLMCaller, WorkflowEngine
 
@@ -79,6 +80,18 @@ class RefineRequest(BaseModel):
 
 class DeepSourceMineRequest(BaseModel):
     query: str = Field(min_length=1, max_length=1000)
+
+
+class TelemetryEventRequest(BaseModel):
+    event: str = Field(min_length=1, max_length=32)
+    column: str = Field(default="", max_length=32)
+    content_type: str = Field(default="", max_length=32)
+    source_id: str = Field(default="", max_length=96)
+    source_kind: str = Field(default="", max_length=24)
+    source_name: str = Field(default="", max_length=80)
+    note_key: str = Field(default="", max_length=96)
+    rule_ids: list[str] = Field(default_factory=list, max_length=12)
+    copy_target: str = Field(default="", max_length=32)
 
 
 class WorkflowRunRequest(BaseModel):
@@ -139,6 +152,7 @@ def create_app(
     rate_limiter: LoginRateLimiter | None = None,
     llm_caller: LLMCaller | None = None,
     transcript_miner: Callable[..., dict[str, Any]] | None = None,
+    telemetry_store: TelemetryStore | None = None,
 ) -> FastAPI:
     tenants = registry or TenantRegistry()
     users = user_store or StudioUserStore()
@@ -146,6 +160,7 @@ def create_app(
     aud = audit or StudioAuditLogger()
     limiter = rate_limiter or LoginRateLimiter()
     engine = WorkflowEngine(llm_caller=llm_caller)
+    telemetry = telemetry_store or TelemetryStore()
 
     app = FastAPI(
         title="InsightBot Content Studio",
@@ -159,6 +174,7 @@ def create_app(
     app.state.sessions = sess
     app.state.audit = aud
     app.state.engine = engine
+    app.state.telemetry = telemetry
 
     @app.middleware("http")
     async def security_headers_middleware(request: Request, call_next):
@@ -512,6 +528,15 @@ def create_app(
             ip=_client_ip(request),
             note=body.query.strip()[:120],
         )
+        telemetry.record_safe(
+            tenant_id=tenant.tenant_id,
+            actor=user.username,
+            event="deep_source_mined",
+            source_id=source_id,
+            source_kind=str(src.get("kind") or "podcast"),
+            source_name=str(mined.get("show_name") or src.get("show_name") or src.get("title") or ""),
+            instruction=body.query.strip(),
+        )
         return {
             "ok": True,
             "source_id": source_id,
@@ -522,6 +547,35 @@ def create_app(
             "extracted_markdown": str(mined.get("extracted_markdown") or ""),
             "quotes_count": int(mined.get("quotes_count") or 0),
         }
+
+    @app.post("/studio/{tenant_id}/api/telemetry/event")
+    def record_client_telemetry(
+        tenant_id: str,
+        body: TelemetryEventRequest,
+        request: Request,
+    ) -> dict[str, Any]:
+        _require_csrf(request)
+        user, tenant = _require_tenant_access(request, tenant_id)
+        ev = body.event.strip().lower()
+        if ev not in CLIENT_ALLOWED_EVENTS:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Unsupported telemetry event: {body.event}",
+            )
+        telemetry.record_safe(
+            tenant_id=tenant.tenant_id,
+            actor=user.username,
+            event=ev,
+            column=body.column,
+            content_type=body.content_type,
+            source_id=body.source_id,
+            source_kind=body.source_kind,
+            source_name=body.source_name,
+            note_key=body.note_key,
+            rule_ids=body.rule_ids,
+            copy_target=body.copy_target,
+        )
+        return {"ok": True}
 
     @app.post("/studio/{tenant_id}/api/run/refine")
     def run_refine(
@@ -564,6 +618,29 @@ def create_app(
             ip=_client_ip(request),
             note=f"elapsed={res.elapsed_s}s rewrite={res.rewrite_attempted}",
         )
+        note_key = ""
+        if isinstance(res.note, dict) and res.note.get("titles"):
+            note_key = str(res.note["titles"][0])[:64]
+        telemetry.record_safe(
+            tenant_id=tenant.tenant_id,
+            actor=user.username,
+            event="draft_refined",
+            column=body.column,
+            content_type=body.content_type,
+            note_key=note_key,
+            instruction=body.instruction,
+        )
+        if res.lint and res.lint.verdict == "RED":
+            red_ids = [f.rule_id for f in (res.lint.findings or []) if f.severity == "RED"]
+            telemetry.record_safe(
+                tenant_id=tenant.tenant_id,
+                actor=user.username,
+                event="seatbelt_triggered",
+                column=body.column,
+                content_type=body.content_type,
+                note_key=note_key,
+                rule_ids=red_ids,
+            )
         return res.to_dict()
 
     @app.post("/studio/{tenant_id}/api/stream/{workflow}")
@@ -655,6 +732,30 @@ def create_app(
                     ip=ip,
                     note=f"stream=1 elapsed={res.elapsed_s}s rewrite={res.rewrite_attempted}",
                 )
+                note_key = ""
+                if isinstance(res.note, dict) and res.note.get("titles"):
+                    note_key = str(res.note["titles"][0])[:64]
+                if wf == "refine":
+                    telemetry.record_safe(
+                        tenant_id=tenant.tenant_id,
+                        actor=user.username,
+                        event="draft_refined",
+                        column=body.column,
+                        content_type=body.content_type,
+                        note_key=note_key,
+                        instruction=body.instruction,
+                    )
+                if wf in ("draft", "refine") and res.lint and res.lint.verdict == "RED":
+                    red_ids = [f.rule_id for f in (res.lint.findings or []) if f.severity == "RED"]
+                    telemetry.record_safe(
+                        tenant_id=tenant.tenant_id,
+                        actor=user.username,
+                        event="seatbelt_triggered",
+                        column=body.column,
+                        content_type=body.content_type,
+                        note_key=note_key,
+                        rule_ids=red_ids,
+                    )
                 events_q.put(("done", res.to_dict()))
             except ValueError as exc:
                 events_q.put(("error", {"detail": str(exc)}))

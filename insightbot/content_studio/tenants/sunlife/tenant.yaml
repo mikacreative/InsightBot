@@ -57,6 +57,7 @@ kb_files:
   - "06_column_demos_sanitized.md"
   - "07_posts_published_summary.json"
   - "08_hnw_strategy_synthesis.md"
+  - "09_performance_signals.md"
 
 external_pack_files:
   - "01_brand_facts_verified.md"

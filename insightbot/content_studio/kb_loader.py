@@ -249,6 +249,11 @@ def build_workflow_kb_context(
             if compact_posts:
                 chunks.append(compact_posts)
                 loaded_files.append("07_posts_published_summary.json")
+            perf_raw = _read_kb_file(tenant, "09_performance_signals.md")
+            if perf_raw:
+                perf_excerpt = perf_raw[:1600].strip()
+                chunks.append(f"<!-- KB:09_performance_signals.md (topic-only, do not copy old style) -->\n{perf_excerpt}")
+                loaded_files.append("09_performance_signals.md")
 
     context_text = "\n\n---\n\n".join(chunks)
     return {
@@ -259,6 +264,35 @@ def build_workflow_kb_context(
         "staged": status["staged"],
         "warning": status["warning"],
     }
+
+
+def resolve_studio_state_dir(tenant: TenantConfig, state_dir: Path | None = None) -> Path:
+    """Resolve persistent per-tenant Content Studio state directory (outside KB staging)."""
+    if state_dir is not None:
+        return state_dir.expanduser() / "tenants" / tenant.tenant_id
+    env_dir = os.environ.get("CONTENT_STUDIO_STATE_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser() / "tenants" / tenant.tenant_id
+    return Path("~/.local/state/insightbot-content-studio").expanduser() / "tenants" / tenant.tenant_id
+
+
+def load_learned_prefs(
+    tenant: TenantConfig,
+    *,
+    state_dir: Path | None = None,
+    max_chars: int = 700,
+) -> str:
+    """Load conservatively auto-learned editorial preferences if present (empty string otherwise)."""
+    prefs_path = resolve_studio_state_dir(tenant, state_dir) / "learned_editorial_prefs.md"
+    if not prefs_path.is_file():
+        return ""
+    try:
+        text = prefs_path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+    if not text:
+        return ""
+    return text[:max_chars].strip()
 
 
 # ---------------- Seeds Loading & Atomic In-UI Claim ----------------

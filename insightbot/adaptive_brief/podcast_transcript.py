@@ -859,6 +859,29 @@ DIGEST_SCHEMA: dict[str, Any] = {
 }
 
 
+def load_source_engagement_weights(
+    weights_path: Path | str | None = None,
+    *,
+    sources_file: str = "",
+) -> dict[str, Any]:
+    """Load optional bounded source engagement weights produced by Content Studio weekly aggregator."""
+    candidates: list[Path] = []
+    if weights_path:
+        candidates.append(Path(weights_path).expanduser())
+    if sources_file:
+        sp = Path(sources_file).expanduser()
+        candidates.append(sp.parent / "exports" / "source_engagement_weights.json")
+    for p in candidates:
+        if p.is_file():
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and isinstance(data.get("weights"), dict):
+                    return data
+            except Exception:
+                continue
+    return {}
+
+
 def triage_episodes(
     episodes: list[PodcastEpisode],
     pillars: list[str],
@@ -866,6 +889,7 @@ def triage_episodes(
     max_select: int = 3,
     max_duration_minutes: int = 120,
     use_llm: bool = True,
+    source_weights: dict[str, Any] | None = None,
 ) -> list[PodcastEpisode]:
     """Stage 1 Triage: rank eligible episodes against project pillars and pick Top N for ASR."""
     if not episodes or max_select <= 0:
@@ -879,6 +903,21 @@ def triage_episodes(
     ]
     if not eligible:
         return []
+
+    weights_map: dict[str, float] = {}
+    exploration_floor = 0.20
+    if isinstance(source_weights, dict):
+        raw_w = source_weights.get("weights")
+        if isinstance(raw_w, dict):
+            for k, v in raw_w.items():
+                try:
+                    weights_map[str(k)] = max(0.70, min(1.40, float(v)))
+                except (TypeError, ValueError):
+                    continue
+        try:
+            exploration_floor = float(source_weights.get("exploration_floor", 0.20))
+        except (TypeError, ValueError):
+            exploration_floor = 0.20
 
     score_map: dict[str, tuple[float, str]] = {}
     if use_llm:
@@ -894,8 +933,17 @@ def triage_episodes(
             }
             for ep in eligible[:25]
         ]
+        weight_hint = ""
+        if weights_map:
+            ranked_w = sorted(weights_map.items(), key=lambda kv: -kv[1])[:8]
+            w_str = "、".join(f"{k}({v:.2f})" for k, v in ranked_w)
+            weight_hint = (
+                f"团队近期真实采纳偏好权重（仅作温和参考，须保留约 {int(round(exploration_floor * 100))}% "
+                f"探索名额给新议题/低曝光节目）：{w_str}\n"
+            )
         prompt = (
             f"项目内容支柱：{', '.join(pillars or DEFAULT_PILLARS)}\n"
+            f"{weight_hint}"
             f"请对以下播客单集打分（0-10分，10分为对35-55岁高净值家庭策略/小红书选题极具启发价值），"
             f"优先选择有反常识洞察、具体机制或真实家庭案例的单集：\n"
             f"{json.dumps(candidates_payload, ensure_ascii=False, indent=2)}"
@@ -928,8 +976,9 @@ def triage_episodes(
 
     for ep in eligible:
         sc, reason = score_map.get(ep.eid, (0.0, ""))
-        ep.triage_score = sc
-        ep.triage_reason = reason
+        mult = weights_map.get(ep.podcast_name, 1.0)
+        ep.triage_score = round(sc * mult, 3) if mult != 1.0 else sc
+        ep.triage_reason = f"{reason} (w={mult:.2f})" if mult != 1.0 and reason else reason
 
     ranked = sorted(eligible, key=lambda e: (e.triage_score, e.published_at), reverse=True)
     return ranked[:max_select]
@@ -1122,12 +1171,17 @@ class XiaoyuzhouTranscriptProvider:
             note = f"0 recent free episodes ({'; '.join(disc_notes[:3])})" if disc_notes else "0 recent free episodes"
             return [], [], ConnectorStatus(self.name, "ok" if not disc_notes else "partial", 0, 0, len(sources), 0.0, note)
 
+        source_weights = load_source_engagement_weights(
+            cfg.get("weights_path"),
+            sources_file=str(cfg.get("sources_file") or ""),
+        )
         selected = triage_episodes(
             episodes,
             pillars,
             max_select=max_transcribe,
             max_duration_minutes=max_duration_min,
             use_llm=use_triage_llm,
+            source_weights=source_weights,
         )
         selected_eids = {ep.eid for ep in selected}
 

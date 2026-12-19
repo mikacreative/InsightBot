@@ -104,6 +104,29 @@
       .replace(/'/g, "&#39;");
   }
 
+  function sendTelemetry(event, payload = {}) {
+    try {
+      const headers = { "Content-Type": "application/json" };
+      headers[CSRF_HEADER] = "1";
+      fetch(`${BASE}/api/telemetry/event`, {
+        method: "POST",
+        credentials: "same-origin",
+        keepalive: true,
+        headers,
+        body: JSON.stringify(Object.assign({ event }, payload)),
+      }).catch(() => {});
+    } catch {
+      // Silent best-effort telemetry; never disrupt editing UX
+    }
+  }
+
+  function currentNoteKey() {
+    if (state.note && Array.isArray(state.note.titles) && state.note.titles.length) {
+      return String(state.note.titles[state.note.selectedTitleIdx || 0] || "").slice(0, 64);
+    }
+    return "";
+  }
+
   function showToast(msg) {
     const el = document.getElementById("toast");
     if (!el) return;
@@ -289,6 +312,12 @@
     const fixBtn = slot.querySelector("#btn-seatbelt-autofix");
     if (fixBtn) {
       fixBtn.addEventListener("click", () => {
+        sendTelemetry("seatbelt_fixed", {
+          column: state.selectedColumn,
+          content_type: state.contentType,
+          note_key: currentNoteKey(),
+          rule_ids: reds.map((r) => r.rule_id).filter(Boolean).slice(0, 12),
+        });
         const summary = reds.map((r) => `「${r.matched}」（${r.fix_hint}）`).join("；");
         runRefineNote(`请仅修正以下合规表达，保留其余内容与零小字结构不变：${summary}`);
       });
@@ -1058,6 +1087,12 @@
           if (seed.xhs_column && (state.tenant.columns || []).includes(seed.xhs_column)) {
             state.selectedColumn = seed.xhs_column;
           }
+          sendTelemetry("seed_picked", {
+            column: seed.xhs_column || state.selectedColumn,
+            source_id: seed.seed_id || "",
+            source_kind: "weekly_seed",
+            source_name: seed.source_subject || (seed.sources && seed.sources[0] && seed.sources[0].source_name) || "",
+          });
           state.mode = "write";
           state.step = 1;
           state.drawerOpen = false;
@@ -1195,6 +1230,12 @@
           if (sl.xhs_column && (state.tenant.columns || []).includes(sl.xhs_column)) {
             state.selectedColumn = sl.xhs_column;
           }
+          sendTelemetry("seed_picked", {
+            column: sl.xhs_column || state.selectedColumn,
+            source_id: src.source_id || "",
+            source_kind: src.kind || "podcast",
+            source_name: src.show_name || src.title || "",
+          });
           state.mode = "write";
           state.step = 1;
           state.drawerOpen = false;
@@ -1394,6 +1435,12 @@
         if (seed.xhs_column && (state.tenant.columns || []).includes(seed.xhs_column)) {
           state.selectedColumn = seed.xhs_column;
         }
+        sendTelemetry("seed_picked", {
+          column: seed.xhs_column || state.selectedColumn,
+          source_id: seed.seed_id || "",
+          source_kind: "weekly_seed",
+          source_name: seed.source_subject || (seed.sources && seed.sources[0] && seed.sources[0].source_name) || "",
+        });
         renderMainCanvas();
         showToast(`已带入本周选题「${seed.headline}」`);
       });
@@ -1408,6 +1455,12 @@
         if (picked.slice.xhs_column && (state.tenant.columns || []).includes(picked.slice.xhs_column)) {
           state.selectedColumn = picked.slice.xhs_column;
         }
+        sendTelemetry("seed_picked", {
+          column: picked.slice.xhs_column || state.selectedColumn,
+          source_id: picked.src.source_id || "",
+          source_kind: picked.src.kind || "podcast",
+          source_name: picked.src.show_name || picked.src.title || "",
+        });
         renderMainCanvas();
         showToast(`已带入深水角度「${picked.slice.topic_title || picked.src.title}」`);
       });
@@ -1510,6 +1563,11 @@
           picked.body || "",
           state.material ? `\n---\n【原始事实参考（请严格依据此处事实，不编造新数字）】\n${state.material}` : "",
         ].filter(Boolean).join("\n\n");
+        sendTelemetry("angle_chosen", {
+          column: picked.column || state.selectedColumn,
+          content_type: state.contentType,
+          note_key: String(picked.title || "").slice(0, 64),
+        });
         runDraftFromBrief(combinedBrief, picked.column || state.selectedColumn);
       });
     });
@@ -1707,9 +1765,21 @@
       });
 
       mainEl.querySelector("#btn-copy-cards").addEventListener("click", () => {
+        sendTelemetry("copy_adopted", {
+          column: state.selectedColumn,
+          content_type: state.contentType,
+          note_key: currentNoteKey(),
+          copy_target: "cards",
+        });
         copyText(formatCardsForDesigner(), `已复制全部 ${state.note.cards.length} 页上屏文字（无冗余小字，可直接发设计）`);
       });
       mainEl.querySelector("#btn-copy-caption").addEventListener("click", () => {
+        sendTelemetry("copy_adopted", {
+          column: state.selectedColumn,
+          content_type: state.contentType,
+          note_key: currentNoteKey(),
+          copy_target: "caption",
+        });
         copyText(formatCaptionForXhs(), "已复制标题 + 正文 + 标签 + 脚注，可直接贴小红书");
       });
     } else {

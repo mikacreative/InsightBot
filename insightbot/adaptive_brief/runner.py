@@ -461,6 +461,52 @@ def _claim_poll_due(pdir: Path, cur: dt.datetime, interval_minutes: int) -> bool
         return True
 
 
+def _weekly_feedback_agg_due(pdir: Path, cur: dt.datetime) -> bool:
+    """Return True on Sunday CST (>= 03:00) if not yet run today, or if >= 7 days elapsed."""
+    state = _read_json(pdir / "receipts" / "last_feedback_agg.json")
+    raw_ts = str(state.get("ran_at") or "").strip()
+    if cur.weekday() != 6 or cur.hour < 3:
+        return False
+    if not raw_ts:
+        return True
+    try:
+        last_dt = dt.datetime.fromisoformat(raw_ts)
+        if last_dt.tzinfo is None:
+            last_dt = last_dt.replace(tzinfo=TZ)
+        last_cst = last_dt.astimezone(TZ)
+        return last_cst.date() != cur.date()
+    except Exception:
+        return True
+
+
+def _run_weekly_feedback_agg_safe(pid: str, pdir: Path, cur: dt.datetime) -> dict[str, Any] | None:
+    """Best-effort weekly Content Studio feedback aggregation (never blocks brief dispatch)."""
+    try:
+        from insightbot.content_studio.feedback_aggregator import run_weekly_aggregation
+        from insightbot.content_studio.tenants import TenantRegistry
+
+        reg = TenantRegistry()
+        tenant = reg.get(pid)
+        if tenant is None:
+            return None
+        res = run_weekly_aggregation(tenant, now=cur)
+        _write_json_600(
+            pdir / "receipts" / "last_feedback_agg.json",
+            {"ran_at": cur.isoformat(timespec="seconds"), "status": "ok", **res},
+        )
+        return res
+    except Exception as exc:
+        _write_json_600(
+            pdir / "receipts" / "last_feedback_agg.json",
+            {
+                "ran_at": cur.isoformat(timespec="seconds"),
+                "status": "error",
+                "error": f"{type(exc).__name__}: {exc}",
+            },
+        )
+        return {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
+
+
 def dispatch_due_projects(
     state_root: Path | None = None,
     *,
@@ -531,6 +577,10 @@ def dispatch_due_projects(
                         },
                     )
                     claim_polls.append({"project_id": pid, "status": "error", "error": f"{type(exc).__name__}: {exc}"})
+
+        # Non-blocking weekly Sunday silent feedback aggregation tick
+        if not dry_run and _weekly_feedback_agg_due(pdir, cur):
+            _run_weekly_feedback_agg_safe(pid, pdir, cur)
 
         prev = _read_json(pdir / "receipts" / "latest.json")
         if not dry_run and prev.get("date") == today_str and prev.get("status") == "verified":

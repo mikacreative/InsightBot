@@ -19,7 +19,7 @@ from insightbot.adaptive_brief._llm import (
     _load_api_key,
 )
 
-from .kb_loader import build_workflow_kb_context
+from .kb_loader import build_workflow_kb_context, load_learned_prefs
 from .linters import LintReport, get_linter
 from .tenants import TenantConfig
 
@@ -287,7 +287,12 @@ def stream_studio_llm(
 call_dmx_markdown = call_studio_llm
 
 
-def _build_shared_system_prompt(tenant: TenantConfig, kb_context: str) -> str:
+def _build_shared_system_prompt(
+    tenant: TenantConfig,
+    kb_context: str,
+    *,
+    learned_prefs: str = "",
+) -> str:
     cols = " | ".join(tenant.columns) if tenant.columns else "未限定"
     pillars = " | ".join(tenant.pillars) if tenant.pillars else "未限定"
     persona = tenant.persona_name or "清透的百年内行"
@@ -313,9 +318,15 @@ def _build_shared_system_prompt(tenant: TenantConfig, kb_context: str) -> str:
 - **严禁泄露内部审稿记录**：知识库中如含内部历史审稿校准参考（`review-evidence`），仅供校准判断尺度，**严禁在任何输出中引用内部同事、客户对接人或具体 KOL 姓名、邮件日期或本地路径**。
 - 输出使用简洁、可直接落地的中文 Markdown，不夹杂多余寒暄或过程自述。
 """
+    parts = [preamble]
     if kb_context:
-        return f"{preamble}\n\n---\n\n### 品牌与合规知识库上下文\n\n{kb_context}"
-    return preamble
+        parts.append(f"### 品牌与合规知识库上下文\n\n{kb_context}")
+    prefs = (learned_prefs or "").strip()
+    if prefs:
+        parts.append(
+            "### 团队近期编辑偏好（仅在满足品牌语感与 18 条红线前提下参考）\n\n" + prefs
+        )
+    return "\n\n---\n\n".join(parts)
 
 
 def _draft_content_type_instructions(content_type: str, pages: int) -> str:
@@ -708,7 +719,9 @@ class WorkflowEngine:
             raise ValueError("source_text 不能为空")
         started = time.monotonic()
         kb = build_workflow_kb_context(tenant, "angle")
-        system_prompt = _build_shared_system_prompt(tenant, kb["context_text"])
+        system_prompt = _build_shared_system_prompt(
+            tenant, kb["context_text"], learned_prefs=load_learned_prefs(tenant)
+        )
 
         user_prompt = f"""请执行 **`/angle`（硬料转译器）** 工作流，将下方素材转译为可直接拍板的小红书选题切口。
 
@@ -780,7 +793,9 @@ class WorkflowEngine:
         page_count = max(4, min(10, int(pages or 6)))
 
         kb = build_workflow_kb_context(tenant, "draft", column=chosen_col)
-        system_prompt = _build_shared_system_prompt(tenant, kb["context_text"])
+        system_prompt = _build_shared_system_prompt(
+            tenant, kb["context_text"], learned_prefs=load_learned_prefs(tenant)
+        )
         template_spec = _draft_content_type_instructions(chosen_type, page_count)
 
         user_prompt = f"""请执行 **`/draft`（刊物初稿生成器）** 工作流，基于下方切口/需求产出可直接进入审稿的成稿。
@@ -897,7 +912,9 @@ class WorkflowEngine:
         chosen_type = content_type.strip() or "刊物图文"
 
         kb = build_workflow_kb_context(tenant, "refine", column=chosen_col)
-        system_prompt = _build_shared_system_prompt(tenant, kb["context_text"])
+        system_prompt = _build_shared_system_prompt(
+            tenant, kb["context_text"], learned_prefs=load_learned_prefs(tenant)
+        )
         ctx_block = (
             f"\n### 原始事实参考材料（用于保持事实一致，严禁编造新数字）\n```text\n{source_context.strip()}\n```\n"
             if source_context.strip()
